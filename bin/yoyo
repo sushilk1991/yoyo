@@ -1269,26 +1269,14 @@ def skill_prompt_block(names: list[str]) -> str:
     )
 
 
-# Injected into every non-raw call when YOYO_DEFAULT_SKILLS is not set at all.
-# The name is yoyo-prefixed on purpose: user skill roots are searched before the
-# bundle, so a plain "fable-mode" would be shadowed by the caller's own personal
-# copy — which is written for an interactive Claude Code session, not a one-shot
-# delegate, and told every agent it was "running as Opus".
-DEFAULT_SKILLS_BUILTIN = "yoyo-fable-mode"
-
-
 def default_skills_from_env() -> list[str]:
     """Skills injected into every non-raw call, from YOYO_DEFAULT_SKILLS (comma-separated).
 
-    An unset variable means the built-in default (yoyo-fable-mode); an explicitly
-    empty one disables default injection. Unresolvable names are skipped with a
-    stderr warning rather than failing the call: a broken default must not take
-    down delegation itself.
+    Unset or empty means no default injection: yoyo ships no default skill.
+    Unresolvable names are skipped with a stderr warning rather than failing the
+    call: a broken default must not take down delegation itself.
     """
-    raw = os.environ.get("YOYO_DEFAULT_SKILLS")
-    if raw is None:
-        raw = DEFAULT_SKILLS_BUILTIN
-    raw = raw.strip()
+    raw = (os.environ.get("YOYO_DEFAULT_SKILLS") or "").strip()
     if not raw:
         return []
     names: list[str] = []
@@ -8770,9 +8758,6 @@ def doctor_live(args: argparse.Namespace) -> int:
 # yoyo's own skills all carry this prefix, which is what lets doctor speak
 # about strays in an agent home without commenting on the user's own skills.
 YOYO_SKILL_PREFIX = "yoyo"
-# Resolved from the yoyo bundle for delegates, never copied into an agent home:
-# it is a delegate-only harness and has no business in the caller's skill list.
-INBUILT_SKILL_NAME = "yoyo-fable-mode"
 
 # Installer and doctor share dependency gates so intentionally skipped skills stay valid.
 _SKILL_REQUIREMENTS = {"yoyo-imagegen": "codex"}
@@ -8917,8 +8902,7 @@ def doctor_report_orphan_skills(installable: set[str]) -> int:
     """Report yoyo skill copies an agent home kept after the bundle dropped them.
 
     Renaming or retiring a bundled skill leaves the old directory in all five
-    homes, still resolvable and still winning lookups: that is how the
-    pre-rename fable-mode went on shadowing the bundled harness for a month.
+    homes, still resolvable and still winning lookups.
     Naming the strays is yoyo's job. Deleting someone's file is not — the copy
     stays until a human moves it.
     """
@@ -8932,10 +8916,7 @@ def doctor_report_orphan_skills(installable: set[str]) -> int:
             if child.name in installable:
                 continue
             orphans += 1
-            # The inbuilt skill is in the bundle and deliberately never copied
-            # out, so a copy here shadows it rather than outliving it.
-            reason = "yoyo installs no copy of it" if child.name == INBUILT_SKILL_NAME else "not in the bundle"
-            print(f"skill {child.name}: ORPHANED, {reason} ({child}) (move it aside to stop it resolving)")
+            print(f"skill {child.name}: ORPHANED, not in the bundle ({child}) (move it aside to stop it resolving)")
     return orphans
 
 
@@ -8952,11 +8933,9 @@ def doctor_check_skill_sync() -> int:
         print("skills: bundled source not found; sync check skipped")
         return 0
     skill_dirs = [child for child in sorted(source.iterdir()) if child.is_dir() and (child / "SKILL.md").exists()]
-    installable = {child.name for child in skill_dirs if child.name != INBUILT_SKILL_NAME}
+    installable = {child.name for child in skill_dirs}
     drifted = doctor_report_orphan_skills(installable)
     for skill_dir in skill_dirs:
-        if skill_dir.name == INBUILT_SKILL_NAME:
-            continue  # inbuilt: resolved from the bundle, never copied out
         try:
             source_text = (skill_dir / "SKILL.md").read_bytes()
         except OSError:
@@ -9021,12 +9000,6 @@ def install_skill(args: argparse.Namespace) -> int:
     # actually installed.
     kept: list[Path] = []
     for skill_source in skill_sources:
-        if skill_source.name == INBUILT_SKILL_NAME:
-            # Inbuilt: yoyo resolves it from its own bundle (bundled_skill_roots),
-            # and copying it out would put a delegate-only harness in the
-            # caller's own skill list.
-            print(f"skipped skill: {skill_source.name} (inbuilt; resolved from the yoyo bundle)")
-            continue
         required = _SKILL_REQUIREMENTS.get(skill_source.name)
         if required and not shutil.which(required):
             print(f"skipped skill: {skill_source.name} (requires {required} on PATH)")
@@ -9064,8 +9037,6 @@ def install_skill(args: argparse.Namespace) -> int:
     pi_skills = pi_agent_skills_dir()
     if not pi_dir_aliases_install_target(pi_skills):
         for source_dir in bundled_dirs:
-            if source_dir.name == INBUILT_SKILL_NAME:
-                continue  # inbuilt: never copied out, so a copy here was never ours
             legacy = pi_skills / source_dir.name
             if not os.path.lexists(str(legacy)):
                 continue

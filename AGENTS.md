@@ -21,7 +21,6 @@ python3 bin/yoyo --help
 - Need a test: subclass `CliTestCase` in `tests/test_yoyo.py` and call `run_cli`. Fake agents with `YOYO_AGENT_ECHO` / `YOYO_AGENT_SLOW`; keep `YOYO_STATE_DIR` isolated (already in `CliTestCase`).
 - Change `VERSION` in `bin/yoyo`: update the expected string in `test_version_outputs_current_release` in the same commit.
 - Edit `skills/yoyo/SKILL.md`: keep every string in `SkillGuardTests.LOAD_BEARING_ANCHORS`. Quote a YAML `description:` that contains `: `.
-- `yoyo-fable-mode` is inbuilt: edit `skills/yoyo-fable-mode/SKILL.md`; do not copy it into agent homes.
 - Flag or caller-recipe questions: read `docs/REFERENCE.md` and `skills/yoyo/SKILL.md`.
 
 ## Done

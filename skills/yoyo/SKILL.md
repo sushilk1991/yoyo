@@ -165,7 +165,7 @@ After saving a final call result, automatic retention removes only old `stdout.t
 
 A judged fan-out is blind: the judge sees shuffled letter labels, and the label → agent key comes back only to you (`judge_labels`). A delegate that calls yoyo itself is one level deeper; past `YOYO_MAX_DEPTH` (default 3) yoyo refuses to delegate — finish the task and return the answer instead.
 
-Every non-raw delegation carries the bundled `yoyo-fable-mode` harness — evidence discipline for one-shot work. `YOYO_DEFAULT_SKILLS` replaces it; the empty string turns it off.
+No skill is injected by default. To add one to every non-raw delegation, set `YOYO_DEFAULT_SKILLS` to a comma-separated list of skill names.
 
 ## Orchestrate step by step
 

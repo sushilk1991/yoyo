@@ -92,9 +92,9 @@ class YoyoTests(CliTestCase):
         self.assertIn("independent second-opinion agent", stdout)
         self.assertIn("Task:\nCheck this.", stdout)
 
-    def test_inbuilt_fable_mode_injected_by_default(self):
-        # With YOYO_DEFAULT_SKILLS unset entirely, the bundled yoyo-fable-mode
-        # skill resolves from the repo's own skills dir and rides every call.
+    def test_no_skill_injected_by_default(self):
+        # yoyo ships no default skill: with YOYO_DEFAULT_SKILLS unset entirely
+        # the delegate's prompt carries no skill block.
         env = {
             "YOYO_AGENT_ECHO": "python3 -c \"import sys; sys.stdout.write(sys.stdin.read())\"",
             "YOYO_DEFAULT_SKILLS": None,
@@ -102,10 +102,8 @@ class YoyoTests(CliTestCase):
         code, stdout, stderr = self.run_cli(["ask", "echo", "hello"], env=env)
 
         self.assertEqual(code, 0, stderr)
-        self.assertIn('<skill name="yoyo-fable-mode">', stdout)
-        self.assertIn("one-shot", stdout)
-        self.assertIn("failure trajectory", stdout)
-        self.assertIn("Task:\nhello", stdout)
+        self.assertNotIn("<skill", stdout)
+        self.assertIn("hello", stdout)
 
     def test_default_skills_empty_string_disables_injection(self):
         env = {
@@ -117,28 +115,26 @@ class YoyoTests(CliTestCase):
         self.assertEqual(code, 0, stderr)
         self.assertNotIn("<skill", stdout)
 
-    def test_personal_fable_mode_skill_cannot_shadow_the_bundled_one(self):
-        # Regression guard. The default used to be the bare name "fable-mode",
-        # which user skill roots win — so every delegate got the caller's own
-        # interactive-session harness (it told them they were "running as Opus")
-        # instead of the delegate one yoyo ships. The yoyo- prefix closes that.
+    def test_default_skills_env_injects_a_named_skill(self):
+        # Default injection is opt-in: a name in YOYO_DEFAULT_SKILLS rides every
+        # non-raw call without a --skill flag.
         with tempfile.TemporaryDirectory() as tmp:
-            skill_dir = Path(tmp) / "fable-mode"
+            skill_dir = Path(tmp) / "house-rules"
             skill_dir.mkdir()
-            (skill_dir / "SKILL.md").write_text("# My Own Harness\ncustom-override-marker\n", encoding="utf-8")
+            (skill_dir / "SKILL.md").write_text("# House Rules\ncustom-default-marker\n", encoding="utf-8")
             env = {
                 "YOYO_AGENT_ECHO": "python3 -c \"import sys; sys.stdout.write(sys.stdin.read())\"",
-                "YOYO_DEFAULT_SKILLS": None,
+                "YOYO_DEFAULT_SKILLS": "house-rules",
                 "YOYO_SKILL_PATH": tmp,
             }
             code, stdout, stderr = self.run_cli(["ask", "echo", "hello"], env=env)
 
         self.assertEqual(code, 0, stderr)
-        self.assertNotIn("custom-override-marker", stdout)
-        self.assertIn('<skill name="yoyo-fable-mode">', stdout)
+        self.assertIn('<skill name="house-rules">', stdout)
+        self.assertIn("custom-default-marker", stdout)
 
     def test_named_skill_still_resolves_from_a_user_skill_root(self):
-        # The shadowing fix must not break ordinary --skill overrides.
+        # An ordinary --skill name resolves from a user skill root.
         with tempfile.TemporaryDirectory() as tmp:
             skill_dir = Path(tmp) / "house-rules"
             skill_dir.mkdir()
@@ -153,12 +149,17 @@ class YoyoTests(CliTestCase):
         self.assertEqual(code, 0, stderr)
         self.assertIn("custom-override-marker", stdout)
 
-    def test_raw_mode_skips_inbuilt_default_skill(self):
-        env = {
-            "YOYO_AGENT_ECHO": "python3 -c \"import sys; sys.stdout.write(sys.stdin.read())\"",
-            "YOYO_DEFAULT_SKILLS": None,
-        }
-        code, stdout, stderr = self.run_cli(["ask", "echo", "--raw", "/cmd verbatim"], env=env)
+    def test_raw_mode_skips_default_skills(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            skill_dir = Path(tmp) / "house-rules"
+            skill_dir.mkdir()
+            (skill_dir / "SKILL.md").write_text("# House Rules\n", encoding="utf-8")
+            env = {
+                "YOYO_AGENT_ECHO": "python3 -c \"import sys; sys.stdout.write(sys.stdin.read())\"",
+                "YOYO_DEFAULT_SKILLS": "house-rules",
+                "YOYO_SKILL_PATH": tmp,
+            }
+            code, stdout, stderr = self.run_cli(["ask", "echo", "--raw", "/cmd verbatim"], env=env)
 
         self.assertEqual(code, 0, stderr)
         self.assertNotIn("<skill", stdout)
@@ -5114,23 +5115,23 @@ class SkillGuardTests(CliTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "home"
             personal_root = Path(tmp) / "personal-skills"
-            foreign = personal_root / "fable-mode" / "SKILL.md"
+            foreign = personal_root / "house-rules" / "SKILL.md"
             foreign.parent.mkdir(parents=True)
             foreign.write_text("# Personal harness\n", encoding="utf-8")
             env = {
                 "HOME": str(home),
                 "PI_CODING_AGENT_DIR": str(home / ".pi/agent"),
-                "YOYO_DEFAULT_SKILLS": "yoyo-fable-mode,fable-mode",
+                "YOYO_DEFAULT_SKILLS": "yoyo,house-rules",
                 "YOYO_SKILL_PATH": str(personal_root),
                 "YOYO_CONFIG": str(Path(tmp) / "missing.json"),
             }
 
             code, stdout, stderr = self.run_cli(["doctor"], env=env)
 
-        bundled = ROOT / "skills" / "yoyo-fable-mode" / "SKILL.md"
+        bundled = ROOT / "skills" / "yoyo" / "SKILL.md"
         self.assertEqual(code, 0, stderr)
-        self.assertIn(f"default skill yoyo-fable-mode: bundled ({bundled})", stdout)
-        self.assertIn(f"default skill fable-mode: OUTSIDE YOYO BUNDLE ({foreign})", stdout)
+        self.assertIn(f"default skill yoyo: bundled ({bundled})", stdout)
+        self.assertIn(f"default skill house-rules: OUTSIDE YOYO BUNDLE ({foreign})", stdout)
 
     def test_doctor_flags_out_of_sync_skill_copy(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -5218,8 +5219,7 @@ class SkillGuardTests(CliTestCase):
 
     def test_doctor_reports_an_orphaned_skill_copy(self):
         # Renaming a bundled skill leaves the old directory behind in every
-        # agent home, where it keeps being resolved: that is exactly how the
-        # pre-rename fable-mode kept shadowing yoyo-fable-mode.
+        # agent home, where it keeps being resolved.
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "home"
             source = Path(tmp) / "source"
@@ -6487,35 +6487,6 @@ class ReviewFixTests(CliTestCase):
             self.assertEqual(code, 0, stderr + stdout)
             self.assertNotIn("yoyodyne", stdout)
             self.assertNotIn("yoyo2", stdout)
-
-    def test_orphan_check_flags_a_copied_inbuilt_skill(self):
-        # yoyo-fable-mode is bundled but never installed, so a copy in an agent
-        # home is a stray that shadows the bundle - and must not be described
-        # as missing from it.
-        with tempfile.TemporaryDirectory() as tmp:
-            home = Path(tmp) / "home"
-            source = Path(tmp) / "source"
-            for name in ("yoyo", "yoyo-fable-mode"):
-                (source / name).mkdir(parents=True)
-                (source / name / "SKILL.md").write_text("# canonical\n", encoding="utf-8")
-            target = home / ".claude" / "skills" / "yoyo"
-            target.mkdir(parents=True)
-            (target / "SKILL.md").write_text("# canonical\n", encoding="utf-8")
-            stray = home / ".claude" / "skills" / "yoyo-fable-mode"
-            stray.mkdir(parents=True)
-            (stray / "SKILL.md").write_text("# canonical\n", encoding="utf-8")
-            env = {
-                "HOME": str(home),
-                "PI_CODING_AGENT_DIR": str(home / ".pi/agent"),
-                "YOYO_SKILL_SOURCE": str(source),
-                "YOYO_STATE_DIR": tmp,
-                "YOYO_CONFIG": str(Path(tmp) / "missing.json"),
-            }
-
-            code, stdout, stderr = self.run_cli(["doctor"], env=env)
-            self.assertEqual(code, 0, stderr)
-            self.assertIn("skill yoyo-fable-mode: ORPHANED", stdout)
-            self.assertIn("yoyo installs no copy of it", stdout)
 
     def test_journal_opt_out_redacts_a_prompt_split_around_flags(self):
         # argparse lets the question sit on both sides of a flag, so matching

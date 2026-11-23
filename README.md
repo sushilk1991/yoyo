@@ -135,7 +135,6 @@ Optional Apple Silicon advice is available through `yoyo advise --file evidence.
 | `yoyo advise --file evidence.json` | Optional local advisory checks; requires separate MLX setup |
 | `yoyo imagegen "..."` | Real raster images via GPT-image |
 | `--session` / `--background` | Durable and detached calls |
-| inbuilt `yoyo-fable-mode` skill | Evidence discipline injected into every delegation (`YOYO_DEFAULT_SKILLS=""` disables) |
 
 Full flags, the access model, custom agents, and design details: **[docs/REFERENCE.md](docs/REFERENCE.md)**.
 
