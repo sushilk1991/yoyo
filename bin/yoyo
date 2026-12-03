@@ -56,6 +56,14 @@ DEFAULT_SKILL_MAX_BYTES = 100_000
 DEFAULT_STATE_DIR = "~/.local/state/yoyo"
 SESSION_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 CODEX_SESSION_ID_RE = re.compile(r"session id:\s*([0-9a-f-]{36})")
+EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "inherit")
+DEFAULT_ROLE_EFFORT: dict[str, str] = {
+    "opinion": "medium",
+    "review": "medium",
+    "worker": "high",
+}
+REVIEW_CAP_MAX_RUNS = 2
+REVIEW_CAP_WINDOW_SECONDS = 3600
 
 
 ROLE_PROMPTS = {
@@ -71,9 +79,11 @@ Return concise sections:
 """,
     "review": """You are being called as an independent code reviewer.
 
-Do not edit files. Prioritize concrete bugs, security issues, behavioral regressions, missing tests, and overcomplication. Findings must include file/line references when the context allows it.
+Do not edit files. Report at most 5 findings: Blocker or High correctness, runtime, security, concurrency, or data-loss bugs ONLY. Every finding must include a `file:line` reference and the concrete failure mechanism.
 
-Return findings first, ordered by severity. If you find no issues, say that directly and name residual test gaps.
+NEVER flag style nits, formatting, markdown/doc polish, or speculative abstractions.
+
+Return findings first, ordered by severity. If clean, reply exactly: "LGTM — no Blocker/High defects."
 """,
     "worker": """You are being called as a delegated worker by another agent.
 
@@ -1382,6 +1392,32 @@ def _muse_prompt_cmd(cmd: list[str], prompt: str, tmpdir: Path) -> list[str]:
     return [str(path) if part == _MUSE_PROMPT_FILE else part for part in cmd]
 
 
+def resolve_effort(args: argparse.Namespace) -> str | None:
+    """Resolve effective reasoning effort for a call, or None to inherit CLI defaults."""
+    explicit = getattr(args, "effort", None)
+    if explicit == "inherit":
+        return None
+    if explicit is not None:
+        return str(explicit)
+    role = getattr(args, "role", None)
+    return DEFAULT_ROLE_EFFORT.get(role) if isinstance(role, str) else None
+
+
+def _agent_arg_sets_effort(spec: AgentSpec, agent_args: list[str] | None) -> bool:
+    """True when raw --agent-arg already sets effort for a CLI that rejects duplicates."""
+    if not agent_args or spec.flavor != "muse":
+        return False
+    for item in agent_args:
+        if (
+            item in ("--reasoning-effort", "--effort")
+            or item.startswith("--reasoning-effort=")
+            or item.startswith("--effort=")
+            or item.startswith("reasoning_effort=")
+        ):
+            return True
+    return False
+
+
 def command_for_agent(
     spec: AgentSpec,
     args: argparse.Namespace,
@@ -1393,6 +1429,8 @@ def command_for_agent(
     session_mode = session_info.get("mode") if isinstance(session_info, dict) else None
     session_backend_id = session_info.get("backend_id") if isinstance(session_info, dict) else None
     codex_exec_command = len(spec.command) >= 2 and spec.command[1] == "exec"
+    effort = resolve_effort(args)
+    lean_read_only = bool(args.read_only) and not bool(getattr(args, "raw", False))
 
     # Each branch only builds the flavor-specific flags. The shared tail
     # (--model, raw --agent-arg passthrough, and the trailing prompt/stdin
@@ -1426,6 +1464,8 @@ def command_for_agent(
             cmd.extend(["--output-last-message", codex_output_file])
         if "--json" not in cmd:
             cmd.append("--json")
+        if effort:
+            cmd.extend(["-c", f"model_reasoning_effort={effort}"])
     elif spec.flavor == "claude":
         # stream-json, as for cursor: every message and tool call lands in the
         # call's stdout capture as it happens (thread watch shows it, and a
@@ -1442,8 +1482,12 @@ def command_for_agent(
         if args.read_only:
             # Restrict built-ins and MCP separately; --tools leaves MCP untouched.
             cmd.extend(["--tools", _CLAUDE_READ_ONLY_TOOLS, "--disallowedTools", _CLAUDE_READ_ONLY_DENIED])
+            if lean_read_only:
+                cmd.append("--disable-slash-commands")
         else:
             cmd.extend(["--permission-mode", "bypassPermissions"])
+        if effort:
+            cmd.extend(["--effort", effort])
     elif spec.flavor == "pi":
         if session_info:
             cmd = [part for part in cmd if part != "--no-session"]
@@ -1484,10 +1528,18 @@ def command_for_agent(
             # permitted). Reads (list_dir, view_file, grep_search) need no
             # permission and work as before.
             cmd.extend(["--mode", "plan", "--sandbox"])
+            if lean_read_only:
+                cmd.append("--disable-slash-commands")
         else:
             cmd.append("--dangerously-skip-permissions")
+        if effort:
+            cmd.extend(["--effort", effort])
     elif spec.flavor == "muse":
         cmd.extend(_muse_args(args))
+        # muse exec rejects duplicate --reasoning-effort flags; skip the default
+        # when the caller explicitly passed an effort flag through --agent-arg.
+        if effort and (getattr(args, "effort", None) is not None or not _agent_arg_sets_effort(spec, getattr(args, "agent_arg", None))):
+            cmd.extend(["--reasoning-effort", effort])
     elif spec.flavor == "grok":
         if args.read_only:
             # Measured on grok 1.0.13: `--permission-mode plan` blocks writes
@@ -2042,6 +2094,92 @@ def write_journal_prompt(run_dir: Path, prompt: str) -> None:
     (run_dir / "prompt.txt").write_text(head + marker, encoding="utf-8")
 
 
+def git_head_sha(cwd: Path) -> str | None:
+    """Return the current git HEAD commit SHA for cwd, or None outside git / unborn HEAD."""
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--verify", "HEAD"],
+            cwd=str(cwd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            check=False,
+            timeout=5.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    sha = proc.stdout.strip()
+    return sha or None
+
+
+def _base_trace_id(trace_id: Any) -> str | None:
+    if not isinstance(trace_id, str) or not trace_id.strip():
+        return None
+    return trace_id.split(":", 1)[0]
+
+
+def count_recent_review_runs(
+    cwd: Path,
+    head: str | None,
+    *,
+    window_seconds: float = REVIEW_CAP_WINDOW_SECONDS,
+    exclude_trace_id: str | None = None,
+) -> int:
+    """Count distinct recent review runs for (cwd, git HEAD) within window_seconds."""
+    root = runs_root()
+    if not root.is_dir():
+        return 0
+    resolved_cwd = str(cwd.resolve())
+    cutoff = utc_now().timestamp() - window_seconds
+    exclude_base = _base_trace_id(exclude_trace_id)
+    seen: set[str] = set()
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return 0
+    for run_dir in entries:
+        if not run_dir.is_dir():
+            continue
+        meta = run_meta(run_dir)
+        if not meta or meta.get("role") != "review":
+            continue
+        meta_cwd = meta.get("cwd")
+        if not isinstance(meta_cwd, str):
+            continue
+        if meta_cwd != resolved_cwd:
+            try:
+                if str(Path(meta_cwd).expanduser().resolve()) != resolved_cwd:
+                    continue
+            except OSError:
+                continue
+        if meta.get("git_head") != head:
+            continue
+        started = run_started_at(meta, run_dir)
+        if started is None or started.timestamp() < cutoff:
+            continue
+        base_trace = _base_trace_id(meta.get("trace_id"))
+        if exclude_base and base_trace == exclude_base:
+            continue
+        seen.add(base_trace or run_dir.name)
+    return len(seen)
+
+
+def check_review_cap(args: argparse.Namespace) -> None:
+    """Refuse a review run if the per-(cwd, HEAD) hourly cap has been reached."""
+    if getattr(args, "force", False) or getattr(args, "dry_run", False):
+        return
+    cwd = resolve_cwd(args.cwd)
+    head = git_head_sha(cwd)
+    count = count_recent_review_runs(cwd, head, exclude_trace_id=getattr(args, "trace_id", None))
+    if count >= REVIEW_CAP_MAX_RUNS:
+        raise YoyoError(
+            f"review cap reached ({REVIEW_CAP_MAX_RUNS} reviews on this repo/HEAD in the last 60m). "
+            "Fix blockers and ship, or pass --force."
+        )
+
+
 def journal_call_start(
     agent_name: str,
     cmd: list[str],
@@ -2066,13 +2204,14 @@ def journal_call_start(
         root.mkdir(parents=True, exist_ok=True)
         run_dir = root / generate_run_id()
         run_dir.mkdir(mode=0o700)
+        role = getattr(args, "role", None)
         meta = {
             "run_id": run_dir.name,
             "mode": "call",
             "agent": agent_name,
             "flavor": flavor,
             "native_adapter": native_adapter,
-            "role": getattr(args, "role", None),
+            "role": role,
             "model": getattr(args, "model", None),
             "cwd": str(cwd),
             "trace_id": getattr(args, "trace_id", None),
@@ -2084,6 +2223,8 @@ def journal_call_start(
             "pid_started": pid_start_time(os.getpid()),
             "started_at": iso_utc(utc_now()),
         }
+        if role == "review":
+            meta["git_head"] = git_head_sha(cwd)
         meta.update(parent_provenance())
         (run_dir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
         # The command alone does not say what was asked: every agent takes the
@@ -2385,18 +2526,22 @@ def start_background_run(args: argparse.Namespace) -> int:
     journal_prompt = " ".join(prompt_words) if prompt_words and call_journal_enabled() else None
     stored_argv = child_argv if call_journal_enabled() else redact_prompt_args(child_argv, prompt_words_of(args))
 
+    resolved_bg_cwd = resolve_cwd(args.cwd)
+    bg_role = getattr(args, "role", None) or ("review" if getattr(args, "command", None) == "review" else None)
     meta = {
         "run_id": run_id,
         # Fan-out commands carry --agents.
         "agent": getattr(args, "agent", None) or getattr(args, "agents", None) or getattr(args, "background_label", None),
-        "role": getattr(args, "role", None),
-        "cwd": str(resolve_cwd(args.cwd)),
+        "role": bg_role,
+        "cwd": str(resolved_bg_cwd),
         "trace_id": args.trace_id,
         "caller": args.caller,
         "argv": stored_argv,
         "pid": None,
         "started_at": iso_utc(started),
     }
+    if bg_role == "review":
+        meta["git_head"] = git_head_sha(resolved_bg_cwd)
     meta.update(parent_provenance())
     if journal_prompt is not None:
         meta["prompt_bytes"] = len(journal_prompt.encode("utf-8"))
@@ -2881,6 +3026,8 @@ def run_fanout(args: argparse.Namespace, names: list[str]) -> int:
     elif getattr(args, "judge_only", False):
         raise YoyoError("--judge-only has no effect without --judge; pass a judge agent too")
 
+    if args.role == "review":
+        check_review_cap(args)
     if getattr(args, "background", False) and not args.dry_run:
         return start_background_run(args)
 
@@ -3081,6 +3228,8 @@ def run_routed_ask(args: argparse.Namespace) -> int:
             raise YoyoError(f"Agent {attempt.agent!r} cannot forward a route's --model; configure a supported kind")
         attempts.append(attempt)
     args.role = attempts[0].role
+    if args.role == "review":
+        check_review_cap(args)
     if args.background and not args.dry_run:
         return start_background_run(args)
     prompt = build_prompt(args)
@@ -3148,6 +3297,8 @@ def run_agent(args: argparse.Namespace) -> int:
     if thread_name:
         prepare_thread_ask(args)
     agents = validate_ask_args(args)
+    if args.role == "review":
+        check_review_cap(args)
     if thread_name and not args.dry_run:
         probe_thread_idle(args)
     if getattr(args, "background", False) and not args.dry_run:
@@ -5140,6 +5291,7 @@ def loop_iteration_args(
         max_input_bytes=args.max_input_bytes,
         max_output_bytes=args.max_output_bytes,
         model=args.model,
+        effort=getattr(args, "effort", None),
         agent_arg=list(args.agent_arg or []),
         session=None,
         session_info=None,
@@ -5575,6 +5727,7 @@ def review_call_args(args: argparse.Namespace, agent_name: str, role: str | None
         max_input_bytes=args.max_input_bytes,
         max_output_bytes=args.max_output_bytes,
         model=args.model,
+        effort=getattr(args, "effort", None) if getattr(args, "effort", None) is not None else ("medium" if role is None else None),
         agent_arg=None,
         session=None,
         session_info=None,
@@ -5620,6 +5773,7 @@ def cmd_review(args: argparse.Namespace) -> int:
     # Fail loudly before spending tokens if any reviewer cannot run read-only.
     for name in {*names, synthesizer}:
         command_for_agent(agents[name], review_call_args(args, name, "review", "probe", "probe"))
+    check_review_cap(args)
 
     if getattr(args, "background", False) and not args.dry_run:
         # The detached child collects the diff itself, at its own start time.
@@ -5850,6 +6004,7 @@ def research_call_args(args: argparse.Namespace, agent_name: str, prompt_text: s
         max_input_bytes=args.max_input_bytes,
         max_output_bytes=args.max_output_bytes,
         model=args.model,
+        effort=getattr(args, "effort", None),
         agent_arg=None,
         session=None,
         session_info=None,
@@ -8761,6 +8916,8 @@ YOYO_SKILL_PREFIX = "yoyo"
 
 # Installer and doctor share dependency gates so intentionally skipped skills stay valid.
 _SKILL_REQUIREMENTS = {"yoyo-imagegen": "codex"}
+# Low-frequency skills skipped by default on `yoyo install-skill` (pass `--all` to include).
+_OPTIONAL_SKILLS = frozenset({"yoyo-thread", "yoyo-research", "yoyo-vision"})
 
 
 def is_yoyo_skill_name(name: str) -> bool:
@@ -8964,6 +9121,9 @@ def doctor_check_skill_sync() -> int:
             )
         # A shared or native copy suffices; zero copies leave callers without guidance.
         if not installed and not has_legacy:
+            if skill_dir.name in _OPTIONAL_SKILLS:
+                print(f"skill {skill_dir.name}: optional (not installed; pass --all to install-skill)")
+                continue
             required = _SKILL_REQUIREMENTS.get(skill_dir.name)
             if required and not shutil.which(required):
                 print(f"skill {skill_dir.name}: skipped (requires {required} on PATH)")
@@ -8997,9 +9157,13 @@ def install_skill(args: argparse.Namespace) -> int:
     bundled_dirs = list(skill_sources)
 
     # Some bundled skills only make sense when the agent that powers them is
-    # actually installed.
+    # actually installed; low-frequency optional skills install only with --all.
+    include_all = bool(getattr(args, "all", False))
     kept: list[Path] = []
     for skill_source in skill_sources:
+        if not include_all and skill_source.name in _OPTIONAL_SKILLS:
+            print(f"skipped skill: {skill_source.name} (optional; pass --all to install)")
+            continue
         required = _SKILL_REQUIREMENTS.get(skill_source.name)
         if required and not shutil.which(required):
             print(f"skipped skill: {skill_source.name} (requires {required} on PATH)")
@@ -9203,6 +9367,8 @@ def build_parser() -> argparse.ArgumentParser:
     ask.add_argument("--stdin-wait", type=float, default=None, help="Seconds to wait for piped stdin before giving up (default 0: read only if already available)")
     ask.add_argument("--no-stdin", action="store_true", help="Never read stdin as context, even when piped")
     ask.add_argument("--model", help="Pass a model name to agents that support --model")
+    ask.add_argument("--effort", choices=EFFORT_LEVELS, default=None, help="Reasoning effort level (default by role: opinion=medium, review=medium, worker=high; 'inherit' skips overriding)")
+    ask.add_argument("--force", action="store_true", help="Bypass the per-(repo, HEAD) review-storm circuit breaker")
     ask.add_argument("--fallback", help="Try these comma-separated agents only after a usage-limit failure or known quota block")
     ask.add_argument("--read-only", action="store_true", default=None, help="Constrain the target agent to read-only mode where supported (the default for --thread turns)")
     ask.add_argument("--write", action="store_false", dest="read_only", help="Full access: the default outside --thread; a --thread turn needs it to edit, for that turn only")
@@ -9272,6 +9438,7 @@ def build_parser() -> argparse.ArgumentParser:
     loop.add_argument("--idle-timeout", type=float, default=None, help="Kill an iteration if it goes this many seconds without new output after its first byte (hang guard)")
     loop.add_argument("--quiet", action="store_true", help="Suppress the periodic progress heartbeat on stderr")
     loop.add_argument("--model", help="Pass a model name to agents that support --model")
+    loop.add_argument("--effort", choices=EFFORT_LEVELS, default=None, help="Reasoning effort level for loop iterations (default: high; 'inherit' skips overriding)")
     loop.add_argument(
         "--spec",
         help="Immutable standing-spec file re-read every iteration and never rewritten (fights goal drift); distinct from the mutable --state file",
@@ -9325,6 +9492,8 @@ def build_parser() -> argparse.ArgumentParser:
     review.add_argument("--max-input-bytes", type=int, default=int(os.environ.get("YOYO_MAX_INPUT_BYTES", str(DEFAULT_MAX_INPUT_BYTES))))
     review.add_argument("--max-output-bytes", type=int, default=int(os.environ.get("YOYO_MAX_OUTPUT_BYTES", str(DEFAULT_MAX_OUTPUT_BYTES))))
     review.add_argument("--model", help="Pass a model name to reviewer agents that support --model")
+    review.add_argument("--effort", choices=EFFORT_LEVELS, default=None, help="Reasoning effort level for reviewers and synthesis (default: medium; 'inherit' skips overriding)")
+    review.add_argument("--force", action="store_true", help="Bypass the per-(repo, HEAD) review-storm circuit breaker")
     review.add_argument("--quiet", action="store_true", help="Suppress the periodic progress heartbeat on stderr")
     review.add_argument("--json", action="store_true", help="Emit a JSON result envelope with per-agent reviews and the synthesis")
     review.add_argument("--dry-run", action="store_true", help="Print the reviewer commands and prompts without running them")
@@ -9374,6 +9543,7 @@ def build_parser() -> argparse.ArgumentParser:
     research.add_argument("--max-input-bytes", type=int, default=int(os.environ.get("YOYO_MAX_INPUT_BYTES", str(DEFAULT_MAX_INPUT_BYTES))))
     research.add_argument("--max-output-bytes", type=int, default=int(os.environ.get("YOYO_MAX_OUTPUT_BYTES", str(DEFAULT_MAX_OUTPUT_BYTES))))
     research.add_argument("--model", help="Pass a model name to agents that support --model")
+    research.add_argument("--effort", choices=EFFORT_LEVELS, default=None, help="Reasoning effort level for researchers and synthesis ('inherit' skips overriding)")
     research.add_argument("--quiet", action="store_true", help="Suppress the periodic progress heartbeat on stderr")
     research.add_argument("--json", action="store_true", help="Emit a JSON result envelope with per-lens perspectives and the synthesis")
     research.add_argument("--dry-run", action="store_true", help="Print the researcher commands and prompts without running them")
@@ -9483,6 +9653,7 @@ def build_parser() -> argparse.ArgumentParser:
     diag.set_defaults(func=doctor)
 
     skill = sub.add_parser("install-skill", help="Install the bundled yoyo coordination skill")
+    skill.add_argument("--all", action="store_true", help="Also install optional skills (yoyo-thread, yoyo-research, yoyo-vision)")
     skill.set_defaults(func=install_skill)
 
     update = sub.add_parser("update", help="Update installed yoyo from the recorded source checkout")
