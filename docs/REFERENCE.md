@@ -527,7 +527,7 @@ Export makes no model call. `--format brief` uses the same packer a turn gets (`
 `yoyo imagegen` generates a raster image by delegating to an agent's native image tool. Two built-in agents have one, and neither needs an API key:
 
 - `codex`: the bundled imagegen skill's built-in `image_gen` tool, run headlessly in `codex exec` on the signed-in ChatGPT plan.
-- `muse`: Muse Code's `image_generation` tool, on the signed-in Muse plan. Its parameters are only `prompt` and `image_paths` (for edits), so `--size` reaches it as the aspect ratio yoyo states in the prompt, and `--quality` has no effect. Exact pixels depend on whether Muse's agent resizes the result (1536x1024 often arrives as 1920x1280), and the tool can return JPEG for a `.png` request.
+- `muse`: Muse Code's `image_generation` tool, on the signed-in Muse plan. Its parameters are only `prompt` and `image_paths` (for edits), so `--size` reaches it only as the aspect ratio yoyo states in the prompt, and `--quality` has no effect. Neither the size nor the aspect ratio is guaranteed: the result often keeps the tool's own 1920x1280, a square request included, unless Muse's agent resizes it. Pin `--agent codex` when dimensions matter. The tool can also return JPEG for a `.png` request.
 
 Yoyo does not select or report the image model; `--model` selects the agent model, not the image generator. A run takes about 30–60 seconds per attempt:
 

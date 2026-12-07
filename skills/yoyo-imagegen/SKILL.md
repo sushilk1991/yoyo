@@ -8,7 +8,7 @@ description: Generate real raster images — diagrams, explainer illustrations, 
 `yoyo imagegen` delegates to an agent's own image tool, copies the result to `--out`, and reports its size. Two subscriptions can render, and neither needs an API key:
 
 - **codex** — the built-in `image_gen` tool on the ChatGPT plan. Preferred: in a side-by-side it placed every requested label and arrow, and it honors exact `--size`.
-- **muse** — Muse Code's `image_generation` tool on the Muse plan. The backup: faster and as good on photoreal scenes, but it misplaced diagram structure. Its tool takes no size or quality argument: it follows the aspect ratio of `--size`, and exact pixels depend on whether its agent resizes (1536x1024 often arrives as 1920x1280).
+- **muse** — Muse Code's `image_generation` tool on the Muse plan. The backup: faster and as good on photoreal scenes, but it misplaced diagram structure. Its tool takes no size or quality argument. yoyo states the aspect ratio in the prompt, but the result often keeps the tool's own 1920x1280 (a 1024x1024 request included) unless Muse's agent resizes it. Pin `--agent codex` when dimensions matter.
 
 The default `--agent auto` tries codex, then muse. It skips an agent whose CLI is not installed or whose quota is spent, and falls through on any failed or unverified attempt, so an image arrives while either plan works. Each attempt gets the full `--timeout`; expect under a minute or two each.
 

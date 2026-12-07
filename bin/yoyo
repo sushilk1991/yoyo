@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator
 
 
-VERSION = "0.36.0"
+VERSION = "0.36.1"
 # The implicit deadline renews on captured activity, bounded by an absolute
 # ceiling. Caller-chosen task budgets and buffered agents remain hard kills.
 DEFAULT_TIMEOUT_SECONDS = 14400
