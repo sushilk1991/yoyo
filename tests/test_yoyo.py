@@ -79,7 +79,7 @@ class YoyoTests(CliTestCase):
         code, stdout, stderr = self.run_cli(["--version"])
 
         self.assertEqual(code, 0, stderr)
-        self.assertEqual(stdout.strip(), "yoyo 0.35.0")
+        self.assertEqual(stdout.strip(), "yoyo 0.36.0")
 
     def test_custom_agent_receives_rendered_prompt_on_stdin(self):
         env = {"YOYO_AGENT_ECHO": "python3 -c \"import sys; print(sys.stdin.read())\""}
@@ -1839,11 +1839,11 @@ class YoyoTests(CliTestCase):
                 "PI_CODING_AGENT_DIR": str(pi_dir),
             }
             real_which = yoyo.shutil.which
-            with mock.patch.object(yoyo.shutil, "which", side_effect=lambda name: None if name == "codex" else real_which(name)):
+            with mock.patch.object(yoyo.shutil, "which", side_effect=lambda name: None if name in ("codex", "muse") else real_which(name)):
                 code, stdout, stderr = self.run_cli(["install-skill"], env=env)
 
             self.assertEqual(code, 0, stderr)
-            self.assertIn("skipped skill: yoyo-imagegen (requires codex on PATH)", stdout)
+            self.assertIn("skipped skill: yoyo-imagegen (requires codex or muse on PATH)", stdout)
             self.assertFalse((home / ".agents" / "skills" / "yoyo-imagegen").exists())
             self.assertFalse(legacy.exists())
             self.assertIn("removed legacy skill", stdout)
@@ -2302,26 +2302,39 @@ class YoyoTests(CliTestCase):
             ref.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 4096)
             out = Path(tmp) / "art-v2.png"
             code, stdout, stderr = self.run_cli(
-                ["imagegen", "make it blue", "--edit", str(ref), "--out", str(out), "--dry-run"],
+                ["imagegen", "make it blue", "--agent", "codex", "--edit", str(ref), "--out", str(out), "--dry-run"],
                 env={"YOYO_CONFIG": str(Path(tmp) / "missing.json")},
             )
         self.assertEqual(code, 0, stderr)
         self.assertIn("Edit the existing image", stdout)
         self.assertIn(str(ref), stdout)
 
-    def test_install_skill_skips_imagegen_skill_without_codex(self):
+    def test_install_skill_skips_imagegen_skill_without_codex_or_muse(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "home"
             home.mkdir()
             env = {"HOME": str(home), "PI_CODING_AGENT_DIR": str(home / ".pi/agent")}
             real_which = yoyo.shutil.which
-            with mock.patch.object(yoyo.shutil, "which", side_effect=lambda name: None if name == "codex" else real_which(name)):
+            with mock.patch.object(yoyo.shutil, "which", side_effect=lambda name: None if name in ("codex", "muse") else real_which(name)):
                 code, stdout, stderr = self.run_cli(["install-skill"], env=env)
 
             self.assertEqual(code, 0, stderr)
-            self.assertIn("skipped skill: yoyo-imagegen (requires codex on PATH)", stdout)
+            self.assertIn("skipped skill: yoyo-imagegen (requires codex or muse on PATH)", stdout)
             self.assertFalse((home / ".claude/skills/yoyo-imagegen").exists())
             self.assertTrue((home / ".claude/skills/yoyo").exists())
+
+    def test_install_skill_installs_imagegen_skill_with_only_muse(self):
+        # Muse's image_generation tool powers imagegen on a machine without codex.
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            home.mkdir()
+            env = {"HOME": str(home), "PI_CODING_AGENT_DIR": str(home / ".pi/agent")}
+            with mock.patch.object(yoyo.shutil, "which", side_effect=lambda name: None if name == "codex" else "/usr/bin/fake"):
+                code, stdout, stderr = self.run_cli(["install-skill"], env=env)
+
+            self.assertEqual(code, 0, stderr)
+            self.assertNotIn("skipped skill: yoyo-imagegen", stdout)
+            self.assertTrue((home / ".claude/skills/yoyo-imagegen/SKILL.md").exists())
 
     def test_install_skill_installs_imagegen_skill_with_codex_present(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -4721,11 +4734,11 @@ class CliCompatibilityTests(CliTestCase):
             optional = Path(env["YOYO_SKILL_SOURCE"]) / "yoyo-imagegen/SKILL.md"
             optional.parent.mkdir()
             optional.write_text("image guidance", encoding="utf-8")
-            with mock.patch.object(yoyo.shutil, "which", side_effect=lambda name: None if name == "codex" else "/fake/agent"):
+            with mock.patch.object(yoyo.shutil, "which", side_effect=lambda name: None if name in ("codex", "muse") else "/fake/agent"):
                 code, stdout, stderr = self.run_cli(["doctor"], env=env)
 
         self.assertEqual(code, 0, stderr)
-        self.assertIn("skill yoyo-imagegen: skipped (requires codex on PATH)", stdout)
+        self.assertIn("skill yoyo-imagegen: skipped (requires codex or muse on PATH)", stdout)
         self.assertNotIn("skill yoyo-imagegen: MISSING", stdout)
 
     def test_doctor_stdout_failure(self):
@@ -5014,6 +5027,312 @@ class MuseTests(CliTestCase):
         skill = (ROOT / "skills/yoyo/SKILL.md").read_text(encoding="utf-8")
         self.assertIn("Muse", skill.split("---")[1])
         self.assertIn("yoyo ask muse", skill)
+
+
+class ImagegenRoutingTests(CliTestCase):
+    """`imagegen --agent auto` and Muse's image_generation path, all with fake agents.
+
+    Every test pins YOYO_IMAGEGEN_AGENTS or --agent: the built-in auto order
+    would reach the real codex and muse CLIs and spend a subscription.
+    """
+
+    PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 4096
+    JPEG = b"\xff\xd8\xff\xe0" + b"0" * 4096
+
+    def _config(self, tmp, agents):
+        config = Path(tmp) / "agents.json"
+        config.write_text(json.dumps({"agents": agents}), encoding="utf-8")
+        return {"YOYO_CONFIG": str(config), "YOYO_STATE_DIR": str(Path(tmp) / "state")}
+
+    def _script(self, tmp, name, body):
+        """A fake agent that touches <tmp>/<name>.ran, then runs body (prompt in `prompt`)."""
+        marker = Path(tmp) / f"{name}.ran"
+        source = (
+            "import os, re, sys\n"
+            f"open({str(marker)!r}, 'a').write('x')\n"
+            "prompt = sys.stdin.read()\n"
+            "match = re.search(r'exactly this path: (\\S+)', prompt)\n"
+            "path = match.group(1) if match else None\n"
+        ) + body
+        return {"command": ["python3", "-c", source]}, marker
+
+    def _writer(self, tmp, name, data=None):
+        return self._script(tmp, name, f"open(path, 'wb').write({data or self.PNG!r})\nprint('generated', path)\n")
+
+    def _no_image(self, tmp, name):
+        return self._script(tmp, name, "print('no image tool here')\n")
+
+    def test_auto_falls_back_when_first_agent_makes_no_image(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            noimg, noimg_ran = self._no_image(tmp, "noimg")
+            gen, gen_ran = self._writer(tmp, "gen")
+            env = self._config(tmp, {"noimg": noimg, "gen": gen})
+            env["YOYO_IMAGEGEN_AGENTS"] = "noimg,gen"
+            out = Path(tmp) / "art.png"
+            code, stdout, stderr = self.run_cli(["imagegen", "a red yo-yo", "--out", str(out), "--json"], env=env)
+
+            self.assertEqual(code, 0, stderr)
+            payload = json.loads(stdout)
+            self.assertEqual(payload["agent"], "gen")
+            self.assertTrue(payload["verified"])
+            self.assertEqual([step["reason"] for step in payload["routing"]], ["unverified", "generated"])
+            self.assertIn("Image not created", payload["routing"][0]["detail"])
+            self.assertIn("yoyo imagegen: noimg unverified", stderr)
+            self.assertIn("trying gen", stderr)
+            self.assertTrue(noimg_ran.exists() and gen_ran.exists())
+            self.assertEqual(out.read_bytes(), self.PNG)
+
+    def test_auto_skips_missing_cli_and_quota_blocked_agent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            capped, capped_ran = self._writer(tmp, "capped")
+            gen, _ = self._writer(tmp, "gen")
+            env = self._config(tmp, {"ghost": {"command": ["/nonexistent/yoyo-ghost-cli"]}, "capped": capped, "gen": gen})
+            env["YOYO_IMAGEGEN_AGENTS"] = "ghost,capped,gen"
+            probed = []
+
+            def quota(name, *args, **kwargs):
+                probed.append(name)
+                return {"agent": name, "source": "live", "blocked": name == "capped", "resets_at": None, "windows": []}
+
+            out = Path(tmp) / "art.png"
+            with mock.patch.object(yoyo, "quota_for_agent", side_effect=quota):
+                code, stdout, stderr = self.run_cli(["imagegen", "x", "--out", str(out), "--json"], env=env)
+
+            self.assertEqual(code, 0, stderr)
+            payload = json.loads(stdout)
+            self.assertEqual([(s["agent"], s["reason"]) for s in payload["routing"]],
+                             [("ghost", "missing"), ("capped", "blocked"), ("gen", "generated")])
+            self.assertFalse(capped_ran.exists())
+            self.assertEqual(probed, ["capped", "gen"])  # a missing CLI is never probed
+
+    def test_auto_reports_every_failure_when_no_agent_makes_an_image(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            crash, _ = self._script(tmp, "crash", "sys.stderr.write('boom\\n'); sys.exit(3)\n")
+            noimg, _ = self._no_image(tmp, "noimg")
+            env = self._config(tmp, {"crash": crash, "noimg": noimg})
+            env["YOYO_IMAGEGEN_AGENTS"] = "crash,noimg"
+            code, _, stderr = self.run_cli(["imagegen", "x", "--out", str(Path(tmp) / "art.png")], env=env)
+
+        self.assertEqual(code, 2)
+        self.assertIn("imagegen made no image: crash failed (exit 3: boom); noimg unverified (Image not created", stderr)
+
+    def test_auto_falls_through_when_an_installed_agent_cannot_launch(self):
+        # A CLI on PATH can still fail to start (a broken shim or interpreter);
+        # that is one candidate's failure, not the route's.
+        with tempfile.TemporaryDirectory() as tmp:
+            shim = Path(tmp) / "broken-shim"
+            shim.write_text("#!/nonexistent/interpreter\n", encoding="utf-8")
+            shim.chmod(0o755)
+            gen, _ = self._writer(tmp, "gen")
+            env = self._config(tmp, {"broken": {"command": [str(shim)]}, "gen": gen})
+            env["YOYO_IMAGEGEN_AGENTS"] = "broken,gen"
+            out = Path(tmp) / "art.png"
+            code, stdout, stderr = self.run_cli(["imagegen", "x", "--out", str(out), "--json"], env=env)
+
+            self.assertEqual(code, 0, stderr)
+            payload = json.loads(stdout)
+            self.assertEqual(payload["agent"], "gen")
+            self.assertEqual([step["reason"] for step in payload["routing"]], ["failed", "generated"])
+            self.assertIn("could not run", payload["routing"][0]["detail"])
+
+            real = yoyo.execute_agent_call
+
+            def denied(agent, *args, **kwargs):
+                if agent == "broken":
+                    raise PermissionError(13, "Permission denied", str(shim))
+                return real(agent, *args, **kwargs)
+
+            with mock.patch.object(yoyo, "execute_agent_call", side_effect=denied):
+                code, stdout, stderr = self.run_cli(["imagegen", "x", "--out", str(out), "--json"], env=env)
+            self.assertEqual(code, 0, stderr)
+            self.assertIn("Permission denied", json.loads(stdout)["routing"][0]["detail"])
+
+    def test_pinned_agent_does_not_fall_back(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            noimg, _ = self._no_image(tmp, "noimg")
+            gen, gen_ran = self._writer(tmp, "gen")
+            env = self._config(tmp, {"noimg": noimg, "gen": gen})
+            env["YOYO_IMAGEGEN_AGENTS"] = "noimg,gen"
+            code, _, stderr = self.run_cli(["imagegen", "x", "--agent", "noimg", "--out", str(Path(tmp) / "art.png")], env=env)
+
+            self.assertEqual(code, 2)
+            self.assertIn("Image not created", stderr)
+            self.assertFalse(gen_ran.exists())
+
+    def test_explicit_fallback_routes_a_named_agent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            noimg, _ = self._no_image(tmp, "noimg")
+            gen, _ = self._writer(tmp, "gen")
+            env = self._config(tmp, {"noimg": noimg, "gen": gen})
+            out = Path(tmp) / "art.png"
+            code, stdout, stderr = self.run_cli(
+                ["imagegen", "x", "--agent", "noimg", "--fallback", "gen", "--out", str(out), "--json"], env=env)
+
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(json.loads(stdout)["agent"], "gen")
+
+    def test_auto_rejects_agent_specific_flags_and_bad_routes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gen, gen_ran = self._writer(tmp, "gen")
+            env = self._config(tmp, {"gen": gen})
+            env["YOYO_IMAGEGEN_AGENTS"] = "gen"
+            out = str(Path(tmp) / "art.png")
+            cases = [
+                (["--model", "m"], "agent-specific"),
+                (["--agent-arg=--x"], "agent-specific"),
+                (["--fallback", "gen"], "--fallback needs a named --agent"),
+                (["--agent", "gen", "--fallback", "nope"], "Unknown agent 'nope'"),
+            ]
+            for extra, message in cases:
+                code, _, stderr = self.run_cli(["imagegen", "x", "--out", out] + extra, env=env)
+                self.assertEqual(code, 2, extra)
+                self.assertIn(message, stderr)
+            env["YOYO_IMAGEGEN_AGENTS"] = "gen,,"
+            code, _, stderr = self.run_cli(["imagegen", "x", "--out", out], env=env)
+            self.assertEqual(code, 2)
+            self.assertIn("comma-separated agent names", stderr)
+            self.assertFalse(gen_ran.exists())
+
+    def test_auto_dry_run_names_route_without_running(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gen, gen_ran = self._writer(tmp, "gen")
+            env = self._config(tmp, {"ghost": {"command": ["/nonexistent/yoyo-ghost-cli"]}, "gen": gen})
+            env["YOYO_IMAGEGEN_AGENTS"] = "ghost,gen"
+            code, stdout, stderr = self.run_cli(
+                ["imagegen", "x", "--out", str(Path(tmp) / "art.png"), "--dry-run", "--json"], env=env)
+
+            self.assertEqual(code, 0, stderr)
+            payload = json.loads(stdout)
+            self.assertEqual(payload["route"], ["ghost", "gen"])
+            self.assertEqual(payload["agent"], "gen")  # the first installed candidate renders
+            self.assertFalse(gen_ran.exists())
+
+    def test_auto_route_survives_background_detach(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            noimg, _ = self._no_image(tmp, "noimg")
+            gen, _ = self._writer(tmp, "gen")
+            env = self._config(tmp, {"noimg": noimg, "gen": gen})
+            env["YOYO_IMAGEGEN_AGENTS"] = "noimg,gen"
+            out = Path(tmp) / "art.png"
+            code, stdout, stderr = self.run_cli(["imagegen", "x", "--out", str(out), "--background"], env=env)
+            self.assertEqual(code, 0, stderr)
+            run_id = stdout.strip()
+            code, _, stderr = self.run_cli(["wait", run_id, "--timeout", "20", "--poll", "0.05"], env=env)
+            self.assertEqual(code, 0, stderr)
+            result = json.loads((Path(env["YOYO_STATE_DIR"]) / "runs" / run_id / "result.json").read_text(encoding="utf-8"))
+            self.assertEqual(result["agent"], "gen")
+            self.assertEqual([step["reason"] for step in result["routing"]], ["unverified", "generated"])
+            self.assertTrue(out.is_file())
+
+    def test_muse_generates_in_private_workspace_and_publishes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "muse-log.json"
+            script = (
+                "import json, os, re, sys\n"
+                "argv = sys.argv[1:]\n"
+                "workspace = argv[argv.index('--workspace') + 1]\n"
+                "prompt = open(argv[argv.index('--prompt-file') + 1], encoding='utf-8').read()\n"
+                "path = re.search(r'exactly this path: (\\S+)', prompt).group(1)\n"
+                "ref = re.search(r'Edit the existing image at (\\S+) ', prompt).group(1)\n"
+                "gen = os.path.join(workspace, 'generated_images')\n"
+                "os.makedirs(gen)\n"
+                "data = open(ref, 'rb').read()[:8] + b'muse' * 1024\n"
+                "open(os.path.join(gen, 'call_1.png'), 'wb').write(data)\n"
+                "open(path, 'wb').write(data)\n"
+                f"json.dump({{'workspace': workspace, 'path': path, 'ref': ref, 'prompt': prompt}}, open({str(log)!r}, 'w'))\n"
+            )
+            env = self._config(tmp, {"fakemuse": {"command": ["python3", "-c", script], "kind": "muse"}})
+            project = Path(tmp) / "project"
+            project.mkdir()
+            ref = project / "ref.png"
+            ref.write_bytes(self.PNG)
+            out = project / "art-v2.png"
+            code, stdout, stderr = self.run_cli(
+                ["imagegen", "make it blue", "--agent", "fakemuse", "--edit", str(ref), "--out", str(out), "--json"], env=env)
+
+            self.assertEqual(code, 0, stderr)
+            payload = json.loads(stdout)
+            self.assertEqual(payload["out"], str(out))
+            self.assertEqual(out.read_bytes(), self.PNG[:8] + b"muse" * 1024)
+            seen = json.loads(log.read_text(encoding="utf-8"))
+            workspace = Path(seen["workspace"])
+            self.assertNotEqual(workspace, project)
+            self.assertEqual(Path(seen["path"]).parent, workspace)
+            self.assertEqual(Path(seen["ref"]).parent, workspace)  # Muse reads only its workspace
+            self.assertIn("image_generation", seen["prompt"])
+            self.assertIn("image_paths", seen["prompt"])
+            self.assertFalse(workspace.exists())  # scratch removed after publishing
+            self.assertEqual(sorted(p.name for p in project.iterdir()), ["art-v2.png", "ref.png"])
+
+    def test_prompt_states_aspect_ratio_and_muse_tool_limits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._config(tmp, {"fakemuse": {"command": ["python3", "-c", "pass"], "kind": "muse"}})
+            code, stdout, stderr = self.run_cli(
+                ["imagegen", "x", "--agent", "fakemuse", "--out", str(Path(tmp) / "art.png"), "--size", "1536x1024", "--dry-run"],
+                env=env)
+
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("Size: 1536x1024 (aspect ratio 3:2).", stdout)
+        self.assertIn("takes no size or quality argument", stdout)
+        self.assertNotIn("image_gen tool", stdout)  # codex's hint stays with codex
+
+    def test_imagegen_reencodes_real_image_saved_with_wrong_extension(self):
+        def fake_convert(path, fmt):
+            self.assertEqual(fmt, "png")
+            path.write_bytes(self.PNG)
+            return True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            jpeg, _ = self._writer(tmp, "jpeg", data=self.JPEG)
+            env = self._config(tmp, {"jpeg": jpeg})
+            out = Path(tmp) / "art.png"
+            with mock.patch.object(yoyo, "convert_image", side_effect=fake_convert):
+                code, stdout, stderr = self.run_cli(["imagegen", "x", "--agent", "jpeg", "--out", str(out), "--json"], env=env)
+            self.assertEqual(code, 0, stderr)
+            payload = json.loads(stdout)
+            self.assertEqual(payload["converted_from"], "jpeg")
+            self.assertEqual(out.read_bytes(), self.PNG)
+
+            with mock.patch.object(yoyo, "convert_image", return_value=False):
+                code, _, stderr = self.run_cli(["imagegen", "x", "--agent", "jpeg", "--out", str(out)], env=env)
+            self.assertEqual(code, 2)
+            self.assertIn("is JPEG, not PNG, and no local converter", stderr)
+            self.assertIn("--out ending in .jpg", stderr)
+
+    def test_stale_wrong_format_file_is_not_revived_by_reencoding(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            noimg, _ = self._no_image(tmp, "noimg")
+            env = self._config(tmp, {"noimg": noimg})
+            out = Path(tmp) / "art.png"
+            out.write_bytes(self.JPEG)
+            with mock.patch.object(yoyo, "convert_image") as convert:
+                code, _, stderr = self.run_cli(["imagegen", "x", "--agent", "noimg", "--out", str(out)], env=env)
+
+        self.assertEqual(code, 2)
+        self.assertIn("unchanged", stderr)
+        convert.assert_not_called()
+
+    @unittest.skipUnless(shutil.which("sips"), "sips ships with macOS")
+    def test_convert_image_reencodes_jpeg_bytes_with_sips(self):
+        # A hand-written 64x64 BMP -> real JPEG via sips, saved under .png the
+        # way Muse's agent did; convert_image must leave a real PNG behind.
+        width = height = 64
+        row = bytes([0, 80, 200]) * width
+        pixels = row * height
+        header = (b"BM" + (54 + len(pixels)).to_bytes(4, "little") + b"\0\0\0\0" + (54).to_bytes(4, "little")
+                  + (40).to_bytes(4, "little") + width.to_bytes(4, "little") + height.to_bytes(4, "little")
+                  + (1).to_bytes(2, "little") + (24).to_bytes(2, "little") + b"\0" * 24)
+        with tempfile.TemporaryDirectory() as tmp:
+            bmp = Path(tmp) / "src.bmp"
+            bmp.write_bytes(header + pixels)
+            mislabeled = Path(tmp) / "art.png"
+            subprocess.run(["sips", "-s", "format", "jpeg", str(bmp), "--out", str(mislabeled)],
+                           check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.assertEqual(yoyo.sniff_image_format(mislabeled), "jpeg")
+
+            self.assertTrue(yoyo.convert_image(mislabeled, "png"))
+            self.assertEqual(yoyo.sniff_image_format(mislabeled), "png")
+            self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()), ["art.png", "src.bmp"])  # no temp left
 
 
 class SkillGuardTests(CliTestCase):

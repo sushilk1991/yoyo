@@ -6,13 +6,13 @@ The full flag-level reference. For the tour, see the [README](../README.md).
 
 | Agent | Command | Notes |
 | --- | --- | --- |
-| `codex` | `codex exec` | Default reviewer/second opinion; powers `imagegen` |
+| `codex` | `codex exec` | Default reviewer/second opinion; preferred `imagegen` renderer |
 | `claude` | `claude -p --output-format stream-json --verbose` | Default worker for scoped edits |
 | `pi` | `pi -p --mode text` | Lightweight and cheap |
 | `cursor` | `cursor-agent -p --output-format stream-json` | On-demand worker and model picker (`--model composer-2.5`, `cursor-grok-4.5-high`, …) |
 | `agy` | `agy -p` | On-demand. Google Antigravity CLI; reuses its native Google login. `--read-only` is `--mode plan --sandbox` with permission prompts auto-denied — no writes, no shell beyond agy's own allowlist. yoyo forwards `--timeout` as `--print-timeout` (agy's own default is 5m) |
 | `grok` | `grok --prompt-file /dev/stdin --output-format plain` | On-demand. A fourth independent vendor for adversarial cross-checks. `--read-only` is a headless tool allowlist (`read_file,grep,list_dir`, MCP meta-tools and subagents removed) — no writes, shell, web, or MCP |
-| `muse` | `muse exec --prompt-file <temporary-file>` | Meta's Muse Code. Workers skip approval but retain the default sandbox; reviews expose only `read_file` and `search` |
+| `muse` | `muse exec --prompt-file <temporary-file>` | Meta's Muse Code. Workers skip approval but retain the default sandbox; reviews expose only `read_file` and `search`; backup `imagegen` renderer |
 
 `codex`, `claude`, and `pi` support `--session` follow-ups and are the battle-tested defaults. The on-demand agents are one-shot only — reach for them when a specific edge fits (a model the others don't expose, a third vendor to break a tie). On-demand agents authenticate through their own CLIs.
 
@@ -443,7 +443,7 @@ The ledger nests — one `ask codex,claude --background` writes a background par
 
 Outcomes stay separate because they need opposite fixes: `hard-timeout` means the caller's budget was too small, `idle-timeout` means the stream stalled, a bare `exit-124` is the agent's own, and `signal` means the caller killed yoyo rather than the agent failing. A record with no `result.json` is `running` if its process is still alive and `no-result` if it died without stamping itself, and one that records no usable exit code is `unreadable`; none of the three joins a rate that would blame an agent for it. The pid is probed only for records that have no result yet, never for the whole ledger. Durations come only from what a run recorded, and percentiles are nearest-rank, so every number is a duration some call actually took. Empty answers are reported as a count against their denominator, not as failures — codex answers via `--output-last-message`, so zero captured bytes is normal for it. There is no cost or token accounting.
 
-`yoyo doctor` reports the effective default skills and the path each resolves from, marking any path outside yoyo's own bundle. It also checks that each installable caller skill exists in at least one supported shared or native home and that every existing copy matches the bundled source. Dependency-gated skills such as `yoyo-imagegen` are not reported missing when their required CLI is absent. It also flags both drifted copies and `yoyo`-prefixed directories the bundle no longer ships — the strays a rename leaves behind, still resolvable and still winning lookups. Pi reads `~/.agents/skills` alongside its own skills dir, so yoyo installs pi's copy only through the shared dir; a leftover copy inside the pi home is reported as LEGACY, and `yoyo install-skill` removes it when it is byte-identical to the bundle or moves it aside intact otherwise (a foreign skill there is left alone). `doctor --strict` fails on missing guidance or any of these copy problems; `yoyo install-skill` resolves its bundle through the recorded checkout and resyncs the drift, and an orphan waits for a human to move it aside — the SKILL.md files are yoyo's interface to calling agents, so a stale copy silently degrades that agent's calling patterns.
+`yoyo doctor` reports the effective default skills and the path each resolves from, marking any path outside yoyo's own bundle. It also checks that each installable caller skill exists in at least one supported shared or native home and that every existing copy matches the bundled source. Dependency-gated skills such as `yoyo-imagegen`, which needs `codex` or `muse`, are not reported missing when none of their required CLIs is present. It also flags both drifted copies and `yoyo`-prefixed directories the bundle no longer ships — the strays a rename leaves behind, still resolvable and still winning lookups. Pi reads `~/.agents/skills` alongside its own skills dir, so yoyo installs pi's copy only through the shared dir; a leftover copy inside the pi home is reported as LEGACY, and `yoyo install-skill` removes it when it is byte-identical to the bundle or moves it aside intact otherwise (a foreign skill there is left alone). `doctor --strict` fails on missing guidance or any of these copy problems; `yoyo install-skill` resolves its bundle through the recorded checkout and resyncs the drift, and an orphan waits for a human to move it aside — the SKILL.md files are yoyo's interface to calling agents, so a stale copy silently degrades that agent's calling patterns.
 
 For failed live probes, doctor takes a bounded diagnostic from stderr, or stdout when stderr is empty; stdout-only quota failures are therefore visible. Claude read-only calls allow built-in read tools and separately deny `mcp__*`, because Claude's `--tools` flag does not restrict configured MCP tools. Full-access workers retain MCP access. [Claude CLI reference](https://code.claude.com/docs/en/cli-reference).
 
@@ -524,14 +524,36 @@ Export makes no model call. `--format brief` uses the same packer a turn gets (`
 
 ## Image generation
 
-`yoyo imagegen` generates a raster image by delegating to the agent's native image-generation capability — for the default agent (codex) that is the bundled imagegen skill's built-in `image_gen` tool, which runs headlessly in `codex exec` on the signed-in ChatGPT plan (no API key). Yoyo does not select or report the image model; `--model` selects the agent model, not the image generator. A run takes ~1–2 minutes:
+`yoyo imagegen` generates a raster image by delegating to an agent's native image tool. Two built-in agents have one, and neither needs an API key:
+
+- `codex`: the bundled imagegen skill's built-in `image_gen` tool, run headlessly in `codex exec` on the signed-in ChatGPT plan.
+- `muse`: Muse Code's `image_generation` tool, on the signed-in Muse plan. Its parameters are only `prompt` and `image_paths` (for edits), so `--size` reaches it as the aspect ratio yoyo states in the prompt, and `--quality` has no effect. Exact pixels depend on whether Muse's agent resizes the result (1536x1024 often arrives as 1920x1280), and the tool can return JPEG for a `.png` request.
+
+Yoyo does not select or report the image model; `--model` selects the agent model, not the image generator. A run takes about 30–60 seconds per attempt:
 
 ```bash
 yoyo imagegen "Hand-drawn flowchart, four boxes SPEC/BUILD/GATE/REVIEW, bold arrows." --out flow.png --size 1536x1024 --quality high
 yoyo imagegen "make the background white" --edit flow.png --out flow-v2.png
+yoyo imagegen "Photo of a black mug on a walnut desk" --out mug.png --agent muse --fallback codex
 ```
 
-No `OPENAI_API_KEY` or `uv` needed — codex renders on its own ChatGPT-subscription auth. yoyo verifies the artifact deterministically: the file must exist, have changed, start with the right magic bytes for its extension, and have a plausible size.
+### Routing
+
+The default `--agent auto` tries `codex`, then `muse`. Codex leads because it placed every requested label and arrow in diagrams and honored exact sizes in a [side-by-side run](compatibility/2026-12-07-imagegen-muse.md); Muse was faster and as good on a photoreal scene. `YOYO_IMAGEGEN_AGENTS=muse,codex` changes the order on one machine. For each candidate, yoyo:
+
+1. Skips it as `missing` when its CLI is not on `PATH`.
+2. Probes its quota as `yoyo quota` does and skips it as `blocked` when spent.
+3. Runs it, then moves on after any failure: `quota`, `failed` (nonzero exit, including timeouts), or `unverified` (exit 0 without a valid image).
+
+Unlike `ask --fallback`, which retries only usage-limit failures, an imagegen route falls through on every failure: the result is one verified file with no partial workspace state, so another vendor's tool is a safe retry. Each attempt gets the full `--timeout`. `--agent NAME --fallback A,B` builds an explicit route; `--agent NAME` alone pins one agent with no fallback. `--model` and `--agent-arg` are agent-specific, so auto rejects them; pass a named `--agent`. `--dry-run` renders the first installed candidate and lists the whole `route`. `--background` keeps the route, since the detached child replays the same arguments.
+
+The JSON envelope names the agent that drew the image in `agent` and lists each step in `routing`. When no candidate makes an image, yoyo exits 2 with a line per attempt.
+
+### Verification
+
+The file must exist, have changed, have a plausible size, and start with the magic bytes for its extension. A real PNG, JPEG, or WebP under the wrong extension is re-encoded in place with `sips` (macOS; PNG and JPEG) or ImageMagick (`magick`/`convert`, including WebP), and the envelope reports `converted_from`. Freshness is checked first, so re-encoding cannot pass off a stale file. Without a converter the run fails and names the extension that would have matched.
+
+Muse runs in a private scratch workspace, not the `--out` directory. Its tool writes `generated_images/` inside the workspace and reads only workspace files, so yoyo copies any `--edit` reference in, verifies the result there, and publishes it to `--out` atomically. The scratch directory is removed afterwards.
 
 `--out` accepts `.png`, `.jpg`, `.jpeg`, and `.webp`; GIF and SVG exports are not supported by `yoyo imagegen`. OpenAI's [Image API documentation](https://developers.openai.com/api/docs/guides/image-generation) describes animated GIF and SVG generation with GPT Image 2.6 via `output_format`. That API is a separate, API-key-backed workflow; its format support does not establish support in the Codex built-in tool or in yoyo.
 

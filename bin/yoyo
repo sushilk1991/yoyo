@@ -10,7 +10,7 @@ import errno
 import fcntl
 import hashlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 import json
 import math
@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator
 
 
-VERSION = "0.35.0"
+VERSION = "0.36.0"
 # The implicit deadline renews on captured activity, bounded by an absolute
 # ceiling. Caller-chosen task budgets and buffered agents remain hard kills.
 DEFAULT_TIMEOUT_SECONDS = 14400
@@ -4747,8 +4747,31 @@ IMAGE_MAGIC: dict[str, bytes] = {
     ".jpeg": b"\xff\xd8\xff",
     ".webp": b"RIFF",
 }
+IMAGE_FORMATS = {".png": "png", ".jpg": "jpeg", ".jpeg": "jpeg", ".webp": "webp"}
 IMAGE_SIZE_RE = re.compile(r"^\d{2,4}x\d{2,4}$")
 MIN_IMAGE_BYTES = 1024
+
+# `imagegen --agent auto` order: the better renderer for yoyo's diagram and
+# explainer work first, the other subscription as its backup. Codex leads on
+# label text and layout fidelity; Muse is faster and comparable on photoreal
+# scenes (docs/compatibility/2026-12-07-imagegen-muse.md). A machine reorders
+# it with YOYO_IMAGEGEN_AGENTS.
+IMAGEGEN_AUTO_ORDER = ("codex", "muse")
+
+# Each vendor names its image tool differently and leaves the file elsewhere.
+IMAGEGEN_TOOL_HINTS: dict[str, tuple[str, str]] = {
+    "codex": (
+        "the imagegen skill's built-in image_gen tool, its preferred default mode — it needs no API key; "
+        "do NOT use the scripts/image_gen.py CLI fallback, which requires OPENAI_API_KEY",
+        "the built-in tool saves under $CODEX_HOME/generated_images/; "
+        "copy that file to the exact path above — the sandbox allows it",
+    ),
+    "muse": (
+        "the image_generation tool; it takes no size or quality argument, so put the aspect ratio in its prompt; "
+        "to edit, pass the reference image in image_paths",
+        "the tool saves under generated_images/ in the workspace; copy that file to the exact path above",
+    ),
+}
 
 
 def image_fingerprint(path: Path) -> tuple[bool, int, int]:
@@ -4757,6 +4780,50 @@ def image_fingerprint(path: Path) -> tuple[bool, int, int]:
     except OSError:
         return (False, 0, 0)
     return (True, stat.st_size, stat.st_mtime_ns)
+
+
+def sniff_image_format(path: Path) -> str | None:
+    try:
+        with path.open("rb") as handle:
+            header = handle.read(16)
+    except OSError:
+        return None
+    if header.startswith(IMAGE_MAGIC[".png"]):
+        return "png"
+    if header.startswith(IMAGE_MAGIC[".jpg"]):
+        return "jpeg"
+    if header.startswith(IMAGE_MAGIC[".webp"]) and header[8:12] == b"WEBP":
+        return "webp"
+    return None
+
+
+def convert_image(path: Path, fmt: str) -> bool:
+    """Re-encode a real image in place as `fmt`; False when no local converter can.
+
+    sips ships with macOS but writes only PNG and JPEG; ImageMagick covers
+    WebP and Linux.
+    """
+    tmp = path.with_name(f".{path.stem}.{uuid.uuid4().hex[:8]}{path.suffix}")
+    commands = []
+    if fmt != "webp" and shutil.which("sips"):
+        commands.append(["sips", "-s", "format", fmt, str(path), "--out", str(tmp)])
+    commands += [[tool, str(path), f"{fmt}:{tmp}"] for tool in ("magick", "convert") if shutil.which(tool)]
+    try:
+        for cmd in commands:
+            try:
+                proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.DEVNULL, timeout=120, check=False)
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if proc.returncode == 0 and sniff_image_format(tmp) == fmt:
+                os.replace(tmp, path)
+                return True
+        return False
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def resolve_imagegen_out(args: argparse.Namespace) -> Path:
@@ -4772,58 +4839,65 @@ def resolve_imagegen_out(args: argparse.Namespace) -> Path:
     return out
 
 
-def build_imagegen_prompt(args: argparse.Namespace, out: Path, edit_path: Path | None) -> str:
+def build_imagegen_prompt(args: argparse.Namespace, out: Path, edit_path: Path | None, flavor: str | None) -> str:
+    tool, saved = IMAGEGEN_TOOL_HINTS.get(flavor or "", (None, None))
     parts = [
         "You are being called as an image-generation worker.",
-        "Generate the requested image with your image-generation skill "
-        "(for codex: the imagegen skill's built-in image_gen tool, its preferred default mode — "
-        "it needs no API key; do NOT use the scripts/image_gen.py CLI fallback, which requires OPENAI_API_KEY).",
+        "Generate the requested image with your image-generation skill" + (f" ({tool})." if tool else "."),
         "Hard constraints:",
         "- Do NOT draw or render the image with code. No PIL/Pillow, no matplotlib, no SVG, no HTML/canvas, no ASCII art. "
         "A programmatically drawn image is a failure.",
         "- If no real image-generation tool is available, create nothing, state that clearly, and exit non-zero.",
         f"- Save the single final image to exactly this path: {out}",
-        "  (for codex: the built-in tool saves under $CODEX_HOME/generated_images/; "
-        "copy that file to the exact path above — the sandbox allows it).",
-        "- After saving, verify the file exists at that path and report its byte size and dimensions.",
     ]
+    if saved:
+        parts.append(f"  ({saved}).")
+    parts.append("- After saving, verify the file exists at that path and report its byte size and dimensions.")
     if edit_path is not None:
         parts.append(f"Edit the existing image at {edit_path} (use your tool's edit mode with it as the reference input).")
     spec = [f"Image prompt:\n{args.prompt_text}"]
     if args.size:
-        spec.append(f"Size: {args.size}.")
+        width, height = (int(part) for part in args.size.split("x"))
+        divisor = math.gcd(width, height) or 1
+        spec.append(f"Size: {args.size} (aspect ratio {width // divisor}:{height // divisor}).")
     if args.quality:
         spec.append(f"Quality: {args.quality}.")
     return "\n".join(parts) + "\n\n" + "\n".join(spec) + "\n"
 
 
-def verify_image_output(out: Path, before: tuple[bool, int, int]) -> int:
-    exists, _, _ = image_fingerprint(out)
-    if not exists:
-        raise YoyoError(f"Image not created: {out}")
+def verify_image_output(out: Path, before: tuple[bool, int, int]) -> tuple[int, str | None]:
+    """Prove `out` is a fresh real image in its extension's format.
+
+    Returns the byte size and, when a real image arrived in another format
+    (Muse's tool can return JPEG for a .png path), the format it was re-encoded
+    from. Freshness is checked first, so re-encoding cannot revive a stale file.
+    """
     after = image_fingerprint(out)
+    if not after[0]:
+        raise YoyoError(f"Image not created: {out}")
     if before[0] and after == before:
         raise YoyoError(f"Image at {out} is unchanged from before the call; treating the run as failed")
-    size = after[1]
-    if size < MIN_IMAGE_BYTES:
-        raise YoyoError(f"Image at {out} is implausibly small ({size} bytes)")
-    magic = IMAGE_MAGIC[out.suffix.lower()]
-    try:
-        with out.open("rb") as handle:
-            header = handle.read(16)
-    except OSError as exc:
-        raise YoyoError(f"Could not read generated image {out}: {exc}") from exc
-    if not header.startswith(magic):
+    if after[1] < MIN_IMAGE_BYTES:
+        raise YoyoError(f"Image at {out} is implausibly small ({after[1]} bytes)")
+    want = IMAGE_FORMATS[out.suffix.lower()]
+    have = sniff_image_format(out)
+    converted = None
+    if have is not None and have != want:
+        if not convert_image(out, want):
+            raise YoyoError(
+                f"Image at {out} is {have.upper()}, not {want.upper()}, and no local converter (sips or ImageMagick) "
+                f"could re-encode it; install ImageMagick or pass an --out ending in .{'jpg' if have == 'jpeg' else have}"
+            )
+        converted, have = have, want
+    if have != want:
         raise YoyoError(f"File at {out} is not a valid {out.suffix.lower()} image (wrong magic bytes); was it drawn with code?")
-    if out.suffix.lower() == ".webp" and header[8:12] != b"WEBP":
-        raise YoyoError(f"File at {out} is not a valid .webp image")
-    return size
+    return image_fingerprint(out)[1], converted
 
 
-def imagegen_exec_args(args: argparse.Namespace, out: Path) -> argparse.Namespace:
+def imagegen_exec_args(args: argparse.Namespace, agent: str, out: Path) -> argparse.Namespace:
     return argparse.Namespace(
         cwd=str(out.parent),
-        agent=args.agent,
+        agent=agent,
         role=None,
         read_only=False,
         caller=args.caller,
@@ -4846,11 +4920,110 @@ def imagegen_exec_args(args: argparse.Namespace, out: Path) -> argparse.Namespac
     )
 
 
+def publish_image(staged: Path, out: Path) -> None:
+    # Copy beside the target, then rename: a reader never sees half an image.
+    tmp = out.with_name(f".{out.stem}.{uuid.uuid4().hex[:8]}{out.suffix}")
+    try:
+        shutil.copyfile(staged, tmp)
+        os.replace(tmp, out)
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def run_imagegen_attempt(
+    agent: str,
+    args: argparse.Namespace,
+    out: Path,
+    edit_path: Path | None,
+    agents: dict[str, AgentSpec],
+) -> dict[str, Any]:
+    """Generate with one agent. A verified result carries out/bytes/verified;
+    an agent that exited 0 without a usable image carries `error` instead.
+
+    Muse's tool writes generated_images/ inside its workspace and reads only
+    workspace files, so Muse works in private scratch: the reference is copied
+    in, and yoyo publishes the verified image to --out itself. Nothing is left
+    in the caller's directory.
+    """
+    flavor = agents[agent].flavor
+    with (_agent_temp_dir() if flavor == "muse" else nullcontext()) as stage:
+        target, reference = out, edit_path
+        if stage is not None:
+            # Resolve it (macOS /var -> /private/var) so the paths in the prompt
+            # match the --workspace Muse sandboxes, which yoyo also resolves.
+            stage = stage.resolve()
+            target = stage / out.name
+            if edit_path is not None:
+                reference = stage / f"reference{edit_path.suffix.lower()}"
+                shutil.copyfile(edit_path, reference)
+        before = image_fingerprint(target)
+        prompt = build_imagegen_prompt(args, target, reference, flavor)
+        result = execute_agent_call(agent, imagegen_exec_args(args, agent, target), prompt, agents)
+        if args.dry_run or int(result.get("exit_code", 1)) != 0:
+            return result
+        try:
+            size, converted = verify_image_output(target, before)
+            if target != out:
+                publish_image(target, out)
+        except (YoyoError, OSError) as exc:
+            result["error"] = str(exc)
+            return result
+    result.update({"out": str(out), "bytes": size, "verified": True})
+    if converted:
+        result["converted_from"] = converted
+    return result
+
+
+def imagegen_candidates(args: argparse.Namespace, agents: dict[str, AgentSpec]) -> list[str]:
+    if args.agent == "auto":
+        if args.fallback is not None:
+            raise YoyoError("--fallback needs a named --agent; --agent auto already falls back")
+        if args.model or args.agent_arg:
+            raise YoyoError("--model and --agent-arg are agent-specific; pass --agent NAME with them")
+        configured = os.environ.get("YOYO_IMAGEGEN_AGENTS", "").strip()
+        names = configured.split(",") if configured else list(IMAGEGEN_AUTO_ORDER)
+    else:
+        names = [args.agent] + (args.fallback.split(",") if args.fallback is not None else [])
+    names = [name.strip() for name in names]
+    if not all(names):
+        raise YoyoError("imagegen agent lists need comma-separated agent names")
+    for name in names:
+        if name not in agents:
+            known = ", ".join(sorted(agents))
+            raise YoyoError(f"Unknown agent {name!r}. Known agents: {known}")
+    return list(dict.fromkeys(names))
+
+
+def imagegen_failure_detail(result: dict[str, Any]) -> str:
+    if result.get("error"):
+        return str(result["error"])
+    if result.get("timed_out") or result.get("idle_timed_out"):
+        return "timed out"
+    text = str(result.get("stderr_plain") or result.get("stderr") or result.get("stdout") or "")
+    last = next((line.strip() for line in reversed(text.splitlines()) if line.strip()), "")
+    return f"exit {result.get('exit_code', 1)}" + (f": {last[:200]}" if last else "")
+
+
+def emit_imagegen_result(result: dict[str, Any], as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(slim_result_for_emission(result), ensure_ascii=False))
+        return
+    stdout = str(result.get("stdout", ""))
+    if stdout.strip():
+        print(stdout.rstrip())
+    converted = result.get("converted_from")
+    note = f", re-encoded from {converted.upper()}" if converted else ""
+    print(f"image: {result['out']} ({result['bytes']} bytes) via {result.get('agent')}{note}")
+    eprint(f"trace_id={result.get('trace_id')}")
+
+
 def cmd_imagegen(args: argparse.Namespace) -> int:
     agents = load_agents()
-    if args.agent not in agents:
-        known = ", ".join(sorted(agents))
-        raise YoyoError(f"Unknown agent {args.agent!r}. Known agents: {known}")
+    candidates = imagegen_candidates(args, agents)
+    routed = args.agent == "auto" or args.fallback is not None
     if args.timeout <= 0:
         raise YoyoError("--timeout must be greater than 0")
     if args.max_output_bytes < 1:
@@ -4872,39 +5045,66 @@ def cmd_imagegen(args: argparse.Namespace) -> int:
     if getattr(args, "background", False) and not args.dry_run:
         return start_background_run(args)
 
-    before = image_fingerprint(out)
-
-    # All agents, codex included, generate via delegation to their own real
-    # image-generation capability. For codex that is the bundled imagegen skill's
-    # built-in image_gen tool, which since codex 0.14x works in
-    # headless `codex exec` and needs no OPENAI_API_KEY — it renders on the
-    # signed-in ChatGPT plan. The old deterministic image_gen.py CLI path
-    # (removed 2026-07) required an API key and is no longer needed.
-    prompt = build_imagegen_prompt(args, out, edit_path)
-    exec_args = imagegen_exec_args(args, out)
-    result = execute_agent_call(args.agent, exec_args, prompt, agents)
+    # Every agent generates through its own real image tool (codex: image_gen
+    # on the ChatGPT plan; muse: image_generation on the Muse plan) — neither
+    # needs an API key. yoyo never draws a substitute.
+    if not routed:
+        result = run_imagegen_attempt(candidates[0], args, out, edit_path, agents)
+        if args.dry_run:
+            emit_dry_run_result(result, args.json)
+            return 0
+        exit_code = int(result.get("exit_code", 1))
+        if exit_code != 0:
+            emit_result(result, args.json)
+            return exit_code
+        if not result.get("verified"):
+            raise YoyoError(str(result.get("error")))
+        emit_imagegen_result(result, args.json)
+        return 0
 
     if args.dry_run:
+        installed = [name for name in candidates if shutil.which(agents[name].command[0])]
+        result = run_imagegen_attempt((installed or candidates)[0], args, out, edit_path, agents)
+        result["route"] = candidates
         emit_dry_run_result(result, args.json)
         return 0
 
-    exit_code = int(result.get("exit_code", 1))
-    if exit_code != 0:
-        emit_result(result, args.json)
-        return exit_code
-
-    size = verify_image_output(out, before)
-    if args.json:
-        payload = dict(result)
-        payload.update({"out": str(out), "bytes": size, "verified": True})
-        print(json.dumps(payload, ensure_ascii=False))
-    else:
-        stdout = str(result.get("stdout", ""))
-        if stdout.strip():
-            print(stdout.rstrip())
-        print(f"image: {out} ({size} bytes)")
-        eprint(f"trace_id={result.get('trace_id')}")
-    return 0
+    # A route falls through on any failure, not only a usage limit as in
+    # `ask --fallback`: the output is one verified file with no partial
+    # workspace state, so another vendor's image tool is always a safe retry.
+    probe_timeout = positive_env_seconds("YOYO_QUOTA_TIMEOUT", MODEL_PROBE_SECONDS)
+    routing: list[dict[str, Any]] = []
+    for index, name in enumerate(candidates):
+        step: dict[str, Any] = {"agent": name}
+        if not shutil.which(agents[name].command[0]):
+            routing.append({**step, "reason": "missing"})
+            continue
+        # Raw flags can select another account; probing the base adapter would
+        # report somebody else's allowance.
+        quota = unknown_quota(name) if args.agent_arg else quota_for_agent(name, out.parent, probe_timeout, agents)
+        if route_is_blocked(quota):
+            routing.append({**step, "reason": "blocked", "resets_at": quota.get("resets_at")})
+            continue
+        try:
+            result = run_imagegen_attempt(name, args, out, edit_path, agents)
+        except (YoyoError, OSError) as exc:
+            # A CLI on PATH can still fail to start (a broken shim or
+            # interpreter); that is this candidate's failure, not the route's.
+            result = {"agent": name, "exit_code": 1, "error": f"could not run: {exc}"}
+        if result.get("verified"):
+            routing.append({**step, "reason": "generated"})
+            result["routing"] = routing
+            emit_imagegen_result(result, args.json)
+            return 0
+        exit_code = int(result.get("exit_code", 1))
+        reason = "quota" if result.get("failure_kind") == "quota" else ("unverified" if exit_code == 0 else "failed")
+        detail = imagegen_failure_detail(result)
+        routing.append({**step, "reason": reason, "exit_code": exit_code, "detail": detail})
+        if index + 1 < len(candidates):
+            eprint(f"yoyo imagegen: {name} {reason} ({detail}); trying {candidates[index + 1]}")
+    tried = "; ".join(f"{step['agent']} {step['reason']}" + (f" ({step['detail']})" if step.get("detail") else "")
+                      for step in routing)
+    raise YoyoError(f"imagegen made no image: {tried}")
 
 
 def loop_task_text(args: argparse.Namespace) -> str:
@@ -8914,8 +9114,17 @@ def doctor_live(args: argparse.Namespace) -> int:
 # about strays in an agent home without commenting on the user's own skills.
 YOYO_SKILL_PREFIX = "yoyo"
 
-# Installer and doctor share dependency gates so intentionally skipped skills stay valid.
-_SKILL_REQUIREMENTS = {"yoyo-imagegen": "codex"}
+# Installer and doctor share dependency gates so intentionally skipped skills
+# stay valid. A skill needs any one of its listed CLIs.
+_SKILL_REQUIREMENTS = {"yoyo-imagegen": ("codex", "muse")}
+
+
+def unmet_skill_requirement(name: str) -> str | None:
+    """The CLIs a skill still lacks, phrased for a skip line, or None when met."""
+    required = _SKILL_REQUIREMENTS.get(name)
+    if not required or any(shutil.which(cli) for cli in required):
+        return None
+    return " or ".join(required)
 # Low-frequency skills skipped by default on `yoyo install-skill` (pass `--all` to include).
 _OPTIONAL_SKILLS = frozenset({"yoyo-thread", "yoyo-research", "yoyo-vision"})
 
@@ -9124,8 +9333,8 @@ def doctor_check_skill_sync() -> int:
             if skill_dir.name in _OPTIONAL_SKILLS:
                 print(f"skill {skill_dir.name}: optional (not installed; pass --all to install-skill)")
                 continue
-            required = _SKILL_REQUIREMENTS.get(skill_dir.name)
-            if required and not shutil.which(required):
+            required = unmet_skill_requirement(skill_dir.name)
+            if required:
                 print(f"skill {skill_dir.name}: skipped (requires {required} on PATH)")
                 continue
             drifted += 1
@@ -9164,8 +9373,8 @@ def install_skill(args: argparse.Namespace) -> int:
         if not include_all and skill_source.name in _OPTIONAL_SKILLS:
             print(f"skipped skill: {skill_source.name} (optional; pass --all to install)")
             continue
-        required = _SKILL_REQUIREMENTS.get(skill_source.name)
-        if required and not shutil.which(required):
+        required = unmet_skill_requirement(skill_source.name)
+        if required:
             print(f"skipped skill: {skill_source.name} (requires {required} on PATH)")
             continue
         kept.append(skill_source)
@@ -9385,7 +9594,8 @@ def build_parser() -> argparse.ArgumentParser:
     imagegen = sub.add_parser("imagegen", help="Generate an image via an agent's native image-generation skill")
     imagegen.add_argument("prompt_text", help="Image prompt (quote it)")
     imagegen.add_argument("--out", required=True, help="Output image path (.png, .jpg, .jpeg, or .webp)")
-    imagegen.add_argument("--agent", default="codex", help="Agent to delegate to (default: codex, which has the native image_gen tool)")
+    imagegen.add_argument("--agent", default="auto", help="Agent to delegate to (default: auto: codex, then muse when codex is missing, quota-blocked, or fails; YOYO_IMAGEGEN_AGENTS reorders)")
+    imagegen.add_argument("--fallback", help="Comma-separated agents to try in order when --agent makes no verified image")
     imagegen.add_argument("--size", help="Image size as WIDTHxHEIGHT, e.g. 1536x1024")
     imagegen.add_argument("--quality", choices=["low", "medium", "high", "auto"], help="Generation quality hint")
     imagegen.add_argument("--edit", help="Existing image to edit instead of generating from scratch")
