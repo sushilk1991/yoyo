@@ -8,7 +8,7 @@ Tested Muse Code 1.4.25 (`1.4.25-R9361.1`) and codex-cli 0.174.0 on macOS arm64,
 
 - Headless `muse exec` exposes `image_generation` with exactly two parameters, `prompt` (required) and `image_paths` (0–50 local paths; one or more makes it an edit or composition). There is no size, quality, or format argument. The schema was read back from a live run.
 - The tool saves under `<workspace>/generated_images/` and returns the image to the model. It returned PNG for some prompts and JPEG for others, in the same session.
-- Native output was 1920x1280 for a 3:2 request. In one portrait run Muse's agent resized the result to the requested 1024x1536 on its own; in others it kept 1920x1280. Exact pixels are agent-dependent; the aspect ratio held in every run.
+- Native output was 1920x1280 for a 3:2 request. In one portrait run Muse's agent resized the result to the requested 1024x1536 on its own; in others it kept 1920x1280. In the local runs the aspect ratio held, but on a second machine a 1024x1024 request came back 1920x1280 (see Rollout). Neither exact pixels nor aspect ratio is guaranteed; both depend on Muse's agent.
 - No API key was present. Generation draws on the signed-in Muse plan; `muse usage --json` reports its window and weekly allowance, which yoyo's existing quota probe reads.
 
 ## What changed in yoyo
@@ -50,8 +50,20 @@ Unit coverage: 14 `ImagegenRoutingTests` (fallback on unverified, failed, and un
 
 A cross-vendor `yoyo review --agents codex,muse` of the change: Codex reported no blocker or high defects. Muse found one high-severity gap: a candidate whose CLI is on `PATH` but fails to launch (a broken shim or interpreter) raised out of the attempt and ended the route instead of falling through. Reproduced with a bad-shebang agent ahead of a working one, fixed by recording the launch error as that candidate's `failed` step, and pinned with a regression test (also covering a raw `PermissionError`) that failed before the fix.
 
+## Rollout
+
+v0.36.0 was installed on three Macs, each verified by `yoyo --version`, `yoyo doctor`, and a live `yoyo imagegen` smoke test (`--size 1024x1024 --quality low`). On the two remote hosts a headless Claude Code agent, started through Rex with only `yoyo`, `mkdir`, `sips`, and `Read` allowed, ran the steps and reported back.
+
+| Host | CLIs | Smoke route | Result |
+| --- | --- | --- | --- |
+| This MacBook Pro | codex, muse | (live runs above) | `yoyo-imagegen` in sync in 8 homes |
+| Anvi Mac Mini | codex, muse | codex `generated` | Verified 1024x1024 PNG, 49.5 s; in sync in 8 homes |
+| Macbook Pro M4 | muse on `PATH`; codex only in interactive shells | codex `missing` → muse `generated` | Verified PNG at 1920x1280 for a 1024x1024 request; in sync in 8 homes. Before this release the skill was not installed there and imagegen could not run |
+
+On the Macbook Pro M4, `/opt/homebrew/bin` (where codex lives) is added to `PATH` only for interactive shells, so every yoyo command, not just imagegen, sees codex as missing there. The Muse result's 3:2 shape for a square request is why v0.36.1 stopped claiming that Muse follows the aspect ratio.
+
 ## Limits
 
 - WebP re-encoding needs ImageMagick; `sips` cannot write WebP. Without a converter, a mismatched format fails the attempt, and auto moves to the next agent.
-- Muse ignores `--quality`, and its exact pixel size depends on its agent. Pin `--agent codex` when exact dimensions matter.
+- Muse ignores `--quality`, and neither its pixel size nor its aspect ratio is guaranteed. Pin `--agent codex` when dimensions matter.
 - A quota probe adds a short native call (`codex app-server` or `muse usage --json`) before each routed attempt. It is skipped when `--agent-arg` selects another account.
