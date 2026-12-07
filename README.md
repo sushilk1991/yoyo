@@ -133,7 +133,7 @@ Optional Apple Silicon advice is available through `yoyo advise --file evidence.
 | `yoyo runs audit` | Per-agent outcomes and p50/p90 over a window of the ledger |
 | `yoyo models codex\|claude` | Native account and model discovery, with no inference |
 | `yoyo advise --file evidence.json` | Optional local advisory checks; requires separate MLX setup |
-| `yoyo imagegen "..."` | Real raster images via GPT-image |
+| `yoyo imagegen "..."` | Real raster images via Codex, falling back to Muse |
 | `--session` / `--background` | Durable and detached calls |
 
 Full flags, the access model, custom agents, and design details: **[docs/REFERENCE.md](docs/REFERENCE.md)**.

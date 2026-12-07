@@ -229,7 +229,7 @@ Use `--max-stall 3` to stop after three iterations leave both state and queue un
 
 ## More
 
-- `yoyo imagegen "<prompt>" --out file.png` — real raster images; see the `yoyo-imagegen` skill.
+- `yoyo imagegen "<prompt>" --out file.png` — real raster images via Codex, falling back to Muse; see the `yoyo-imagegen` skill.
 - Images you cannot see (screenshots, error dialogs) — see the `yoyo-vision` skill.
 - Video (YouTube, Loom, screen recordings) — see the `yoyo-watch` skill.
 - `yoyo research` in depth — see the `yoyo-research` skill.

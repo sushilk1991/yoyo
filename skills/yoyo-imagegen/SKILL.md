@@ -5,14 +5,23 @@ description: Generate real raster images — diagrams, explainer illustrations, 
 
 # Yoyo Imagegen
 
-`yoyo imagegen` delegates to a headless `codex exec` run that renders through codex's built-in `image_gen` tool, copies the result to `--out`, and reports its size. It needs a signed-in codex CLI and **no `OPENAI_API_KEY`** — the tool renders on the ChatGPT subscription login. Yoyo does not select or report the underlying image model; `--model` controls the agent model. Expect 1–2 minutes.
+`yoyo imagegen` delegates to an agent's own image tool, copies the result to `--out`, and reports its size. Two subscriptions can render, and neither needs an API key:
 
-Yoyo verifies the artifact deterministically: the file exists, changed, carries correct magic bytes for its extension, and has a plausible size. That rejects junk, a stale leftover, and a renamed SVG — but a matplotlib-drawn PNG would also pass. **Read the image yourself before embedding it.** Yoyo proves it is a real image; only you can tell whether it is the right one.
+- **codex** — the built-in `image_gen` tool on the ChatGPT plan. Preferred: in a side-by-side it placed every requested label and arrow, and it honors exact `--size`.
+- **muse** — Muse Code's `image_generation` tool on the Muse plan. The backup: faster and as good on photoreal scenes, but it misplaced diagram structure. Its tool takes no size or quality argument: it follows the aspect ratio of `--size`, and exact pixels depend on whether its agent resizes (1536x1024 often arrives as 1920x1280).
+
+The default `--agent auto` tries codex, then muse. It skips an agent whose CLI is not installed or whose quota is spent, and falls through on any failed or unverified attempt, so an image arrives while either plan works. Each attempt gets the full `--timeout`; expect under a minute or two each.
 
 ```bash
-yoyo imagegen "IMAGE PROMPT" --out diagram.png --size 1536x1024 --quality high
+yoyo imagegen "IMAGE PROMPT" --out diagram.png --size 1536x1024 --quality high          # auto: codex, then muse
 yoyo imagegen "make the background white" --edit diagram.png --out diagram-v2.png
+yoyo imagegen "PHOTO PROMPT" --out photo.png --agent muse --fallback codex           # photoreal: Muse first
+yoyo imagegen "IMAGE PROMPT" --out icon.png --agent codex                            # pinned: no fallback
 ```
+
+`--json` names the agent that drew the image in `agent`, and `routing` lists each step: `missing`, `blocked`, `quota`, `failed`, `unverified`, `generated`. When every agent fails, yoyo exits 2 with one line per attempt: report it, do not draw a substitute. `YOYO_IMAGEGEN_AGENTS=muse,codex` reorders auto on one machine. `--model` and `--agent-arg` are agent-specific, so they need a named `--agent`. Yoyo does not select or report the underlying image model; `--model` controls the agent model.
+
+Yoyo verifies the artifact deterministically: the file exists, changed, carries correct magic bytes for its extension, and has a plausible size. A real image in the wrong format (Muse sometimes returns JPEG) is re-encoded with `sips` or ImageMagick, and the envelope reports `converted_from`. That rejects junk, a stale leftover, and a renamed SVG — but a matplotlib-drawn PNG would also pass. **Read the image yourself before embedding it.** Yoyo proves it is a real image; only you can tell whether it is the right one.
 
 - `--out` is required: `.png`, `.jpg`, `.jpeg`, `.webp`, resolved against `--cwd`.
 - `--size WIDTHxHEIGHT` — `1536x1024` for doc and plan images, `1024x1024` for icons, up to `3840x2160`.
