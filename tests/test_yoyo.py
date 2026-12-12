@@ -461,6 +461,31 @@ class YoyoTests(CliTestCase):
             code, _, _ = self.run_cli(["wait", run_id, "--timeout", "1", "--poll", "0.01"], env={"YOYO_STATE_DIR": tmp})
             self.assertEqual(code, 7)
 
+    def test_wait_fails_on_signal_and_preserves_recovered_answer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"YOYO_STATE_DIR": tmp}
+            run_id = "20000101T000000-00000015"
+            result = {"exit_code": None, "killed_by_signal": 15}
+            run_dir = self._finished_run(tmp, run_id, result)
+            answer = "Recovered answer\n"
+            (run_dir / "answer.txt").write_text(answer, encoding="utf-8")
+
+            wait = ["wait", run_id, "--timeout", "1"]
+            with self.subTest(command="wait"):
+                code, stdout, stderr = self.run_cli(wait, env=env)
+                self.assertEqual(stdout, answer)
+                self.assertEqual(code, 1, stderr)
+
+            for argv, expected_code in ((wait + ["--json"], 1), (["runs", "show", run_id, "--json"], 0)):
+                with self.subTest(argv=argv):
+                    code, stdout, stderr = self.run_cli(argv, env=env)
+                    payload = json.loads(stdout)
+                    self.assertEqual(payload["status"], "done")
+                    self.assertEqual(payload["stdout"], answer)
+                    self.assertIsNone(payload["exit_code"])
+                    self.assertEqual(payload["killed_by_signal"], 15)
+                    self.assertEqual(code, expected_code, stderr)
+
     def test_wait_timeout_reports_proof_of_life(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = {"YOYO_STATE_DIR": tmp}

@@ -3721,8 +3721,11 @@ def show_run(run_id: str, as_json: bool, *, exit_with_result: bool = False) -> i
         emit_result(payload, as_json)
         if not exit_with_result:
             return 0
+        exit_code = payload.get("exit_code", 0)
+        if exit_code is None and payload.get("killed_by_signal") is not None:
+            return 1
         try:
-            return int(payload.get("exit_code", 0))
+            return int(exit_code)
         except (TypeError, ValueError):
             return 0
 
