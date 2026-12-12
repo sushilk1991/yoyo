@@ -3721,13 +3721,9 @@ def show_run(run_id: str, as_json: bool, *, exit_with_result: bool = False) -> i
         emit_result(payload, as_json)
         if not exit_with_result:
             return 0
-        exit_code = payload.get("exit_code", 0)
-        if exit_code is None and payload.get("killed_by_signal") is not None:
-            return 1
-        try:
-            return int(exit_code)
-        except (TypeError, ValueError):
-            return 0
+        # Match watch: a journal without a real process status cannot prove success.
+        exit_code = payload.get("exit_code")
+        return exit_code if type(exit_code) is int and 0 <= exit_code <= 255 else 1
 
     if as_json:
         print(json.dumps({"run_id": run_id, "status": status, "meta": meta}, ensure_ascii=False))

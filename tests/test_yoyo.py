@@ -486,6 +486,11 @@ class YoyoTests(CliTestCase):
                     self.assertEqual(payload["killed_by_signal"], 15)
                     self.assertEqual(code, expected_code, stderr)
 
+            for result in ({}, {"exit_code": None}, {"exit_code": "0"}, {"exit_code": 256}):
+                with self.subTest(result=result):
+                    (run_dir / "result.json").write_text(json.dumps(result), encoding="utf-8")
+                    self.assertEqual(self.run_cli(wait, env=env)[0], 1)
+
     def test_wait_timeout_reports_proof_of_life(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = {"YOYO_STATE_DIR": tmp}
