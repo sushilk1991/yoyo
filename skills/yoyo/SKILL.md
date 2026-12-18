@@ -230,6 +230,7 @@ Use `--max-stall 3` to stop after three iterations leave both state and queue un
 ## More
 
 - `yoyo imagegen "<prompt>" --out file.png` — real raster images via Codex, falling back to Muse; see the `yoyo-imagegen` skill.
+- `yoyo videogen "<prompt>" --out clip.mp4 [--image ref.png] [--duration 8] [--ratio 9:16]` — one clip with sound via Muse Video 2 (`--agent fal --model ID` for fal). Name refs `@Image1`…, quote spoken lines. Each run is a paid render: if it fails after printing a job id, run `yoyo videogen --resume RUN_ID`; never re-run the prompt.
 - Images you cannot see (screenshots, error dialogs) — see the `yoyo-vision` skill.
 - Video (YouTube, Loom, screen recordings) — see the `yoyo-watch` skill.
 - `yoyo research` in depth — see the `yoyo-research` skill.

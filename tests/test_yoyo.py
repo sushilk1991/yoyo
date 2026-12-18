@@ -79,7 +79,7 @@ class YoyoTests(CliTestCase):
         code, stdout, stderr = self.run_cli(["--version"])
 
         self.assertEqual(code, 0, stderr)
-        self.assertEqual(stdout.strip(), "yoyo 0.36.1")
+        self.assertEqual(stdout.strip(), "yoyo 0.37.0")
 
     def test_custom_agent_receives_rendered_prompt_on_stdin(self):
         env = {"YOYO_AGENT_ECHO": "python3 -c \"import sys; print(sys.stdin.read())\""}
@@ -5333,6 +5333,261 @@ class ImagegenRoutingTests(CliTestCase):
             self.assertTrue(yoyo.convert_image(mislabeled, "png"))
             self.assertEqual(yoyo.sniff_image_format(mislabeled), "png")
             self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()), ["art.png", "src.bmp"])  # no temp left
+
+
+@unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "videogen verification needs ffmpeg")
+class VideogenTests(CliTestCase):
+    """`yoyo videogen` with a fake Muse worker and a mock fal queue; nothing is paid for."""
+
+    KEY = "fal-test-secret-9f8e7d"
+
+    @classmethod
+    def setUpClass(cls):
+        cls._fixture_dir = tempfile.TemporaryDirectory(prefix="yoyo-video-fixture-")
+        base = Path(cls._fixture_dir.name)
+        cls.CLIP = base / "clip.mp4"  # 4 s, 90x160 (9:16), with sound
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=90x160:rate=10",
+                        "-f", "lavfi", "-i", "sine=frequency=440", "-t", "4", "-c:v", "mpeg4", "-c:a", "aac",
+                        "-shortest", str(cls.CLIP)], check=True)
+        cls.REF = base / "ref.png"
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=red:s=32x32",
+                        "-frames:v", "1", str(cls.REF)], check=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._fixture_dir.cleanup()
+
+    def _muse(self, tmp, body):
+        """A fake `muse exec`: reads the rendered prompt file, then runs body."""
+        source = (
+            "import re, shutil, sys\n"
+            "from pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            "prompt = Path(args[args.index('--prompt-file') + 1]).read_text()\n"
+            f"open({str(Path(tmp) / 'muse.log')!r}, 'a').write(prompt + '\\n=====\\n')\n"
+            "out = re.search(r'exactly this path: (\\S+)', prompt).group(1)\n"
+            "job = re.search(r'job ID to (\\S+) before', prompt)\n"
+            f"clip = {str(self.CLIP)!r}\n"
+        ) + body
+        config = Path(tmp) / "agents.json"
+        config.write_text(json.dumps({"agents": {"muse": {"kind": "muse", "command": [sys.executable, "-c", source]}}}))
+        return {"YOYO_CONFIG": str(config), "YOYO_STATE_DIR": str(Path(tmp) / "state")}
+
+    def _records(self, tmp):
+        return [json.loads(path.read_text()) for path in sorted((Path(tmp) / "state" / "runs").glob("*/videogen.json"))]
+
+    def _serve_fal(self, *, fail_submit=False):
+        import http.server
+        import threading
+
+        seen = []
+        clip = self.CLIP.read_bytes()
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _send(self, code, payload, content_type="application/json"):
+                data = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                seen.append(("POST", self.path, self.headers.get("Authorization"), body))
+                if fail_submit:
+                    return self._send(401, {"detail": f"bad key {self.headers.get('Authorization')}"})
+                base = f"http://127.0.0.1:{self.server.server_port}"
+                self._send(200, {"request_id": "req-1", "status_url": f"{base}/fal-ai/test/requests/req-1/status",
+                                 "response_url": f"{base}/fal-ai/test/requests/req-1"})
+
+            def do_GET(self):
+                seen.append(("GET", self.path, self.headers.get("Authorization"), None))
+                base = f"http://127.0.0.1:{self.server.server_port}"
+                if self.path.endswith("/status"):
+                    polls = sum(1 for item in seen if item[1].endswith("/status"))
+                    return self._send(200, {"status": "COMPLETED" if polls > 1 else "IN_PROGRESS"})
+                if self.path == "/files/clip.mp4":
+                    return self._send(200, clip, "video/mp4")
+                self._send(200, {"video": {"url": f"{base}/files/clip.mp4"}})
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_port}", seen
+
+    def _fal_env(self, tmp, base):
+        env = self._muse(tmp, "sys.exit(9)\n")
+        env.update({"YOYO_FAL_QUEUE_URL": base, "YOYO_FAL_POLL_SECONDS": "0.01", "FAL_KEY": self.KEY})
+        return env
+
+    def test_rejects_bad_requests_before_any_call(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._muse(tmp, "raise SystemExit('must not run')\n")
+            cases = [
+                (["videogen", "x", "--out", "a.mov"], "use .mp4"),
+                (["videogen", "x", "--out", "a.mp4", "--duration", "45"], "Muse renders 4 to 30 seconds"),
+                (["videogen", "  ", "--out", "a.mp4"], "non-empty video prompt"),
+                (["videogen", "x", "--out", "a.mp4", "--agent", "fal"], "needs --model"),
+                (["videogen", "x", "--out", "a.mp4", "--image", "missing.png"], "--image must be an existing"),
+                (["videogen", "x", "--out", "a.mp4", "--resume", "20260101T000000-deadbeef", "--image", "r.png"], "takes no prompt"),
+            ]
+            for argv, message in cases:
+                code, _, stderr = self.run_cli(argv + ["--cwd", tmp], env=env)
+                self.assertEqual(code, 2, argv)
+                self.assertIn(message, stderr)
+            self.assertFalse((Path(tmp) / "muse.log").exists())
+
+    def test_dry_run_renders_the_one_generate_worker_prompt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._muse(tmp, "")
+            code, stdout, stderr = self.run_cli(
+                ["videogen", 'she says "hi"', "--out", str(Path(tmp) / "a.mp4"), "--duration", "8",
+                 "--image", str(self.REF), "--dry-run"], env=env)
+
+        self.assertEqual(code, 0, stderr)
+        self.assertIn('operation "generate" exactly ONCE', stdout)
+        self.assertIn('Call settings: ratio "9:16", duration 8, reference_image_paths', stdout)
+        self.assertIn("@Image1 is image1.png", stdout)
+        self.assertIn("no ffmpeg slideshow, no Remotion", stdout)
+        self.assertIn('Video prompt:\nshe says "hi"', stdout)
+
+    def test_muse_clip_is_verified_published_and_its_job_recorded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._muse(tmp, "Path(job.group(1)).write_text('job-42')\nshutil.copyfile(clip, out)\nprint('saved\\nJOB_ID: job-42')\n")
+            out = Path(tmp) / "clip.mp4"
+            code, stdout, stderr = self.run_cli(
+                ["videogen", "a kitchen", "--out", str(out), "--duration", "4", "--image", str(self.REF), "--json"], env=env)
+
+            self.assertEqual(code, 0, stderr)
+            payload = json.loads(stdout)
+            self.assertTrue(payload["verified"])
+            self.assertEqual(payload["job_id"], "job-42")
+            self.assertEqual((payload["video"]["width"], payload["video"]["height"]), (90, 160))
+            self.assertTrue(payload["video"]["has_audio"])
+            self.assertEqual(out.read_bytes(), self.CLIP.read_bytes())
+            [record] = self._records(tmp)
+            self.assertEqual((record["job_id"], record["state"], record["verified"]), ("job-42", "done", True))
+            self.assertIn("reference_image_paths", (Path(tmp) / "muse.log").read_text())
+
+    def test_worker_that_only_leaves_the_tool_output_still_publishes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._muse(tmp, "d = Path(out).parent / 'generated_videos'\nd.mkdir()\nshutil.copyfile(clip, d / 'v.mp4')\n")
+            out = Path(tmp) / "clip.mp4"
+            code, _, stderr = self.run_cli(["videogen", "x", "--out", str(out)], env=env)
+
+            self.assertEqual(code, 0, stderr)
+            self.assertTrue(out.is_file())
+
+    def test_ffprobe_rejects_a_fake_file_and_flags_a_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "clip.mp4"
+            env = self._muse(tmp, "Path(out).write_bytes(b'not a video' * 500)\n")
+            code, stdout, stderr = self.run_cli(["videogen", "x", "--out", str(out), "--json"], env=env)
+            self.assertEqual(code, 1)
+            self.assertIn("no video stream", json.loads(stdout)["error"])
+            self.assertFalse(out.exists())
+
+            env = self._muse(tmp, "shutil.copyfile(clip, out)\n")
+            code, stdout, stderr = self.run_cli(["videogen", "x", "--out", str(out), "--duration", "10",
+                                                 "--ratio", "16:9", "--json"], env=env)
+            payload = json.loads(stdout)
+            self.assertEqual(code, 1)
+            self.assertFalse(payload["verified"])
+            self.assertIn("duration 4.0", payload["error"])
+            self.assertIn("frame 90x160, asked 16:9", payload["error"])
+            self.assertTrue(out.exists())  # a paid clip is kept even when it misses the request
+
+    def test_resume_only_fetches_the_recorded_job(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "clip.mp4"
+            # The id file in the same `JOB_ID:` form the reply uses still counts.
+            env = self._muse(tmp, "import os\nassert 'FAL_KEY' not in os.environ\n"
+                                  "Path(job.group(1)).write_text('JOB_ID: job-7\\n')\nsys.exit(1)\n")
+            env["FAL_KEY"] = self.KEY
+            code, _, stderr = self.run_cli(["videogen", "x", "--out", str(out), "--duration", "4"], env=env)
+            self.assertEqual(code, 1)
+            run_id = re.search(r"--resume (\S+)", stderr).group(1)
+            self.assertEqual(self._records(tmp)[0]["job_id"], "job-7")
+
+            env = self._muse(tmp, "assert 'job_id \"job-7\"' in prompt and 'video-download worker' in prompt\n"
+                                  "shutil.copyfile(clip, out)\n")
+            code, stdout, stderr = self.run_cli(["videogen", "--resume", run_id, "--json"], env=env)
+
+            self.assertEqual(code, 0, stderr)
+            payload = json.loads(stdout)
+            self.assertEqual((payload["job_id"], payload["out"]), ("job-7", str(out)))
+            self.assertNotIn("exactly ONCE", (Path(tmp) / "muse.log").read_text().split("=====")[-2])
+
+    def test_auto_never_moves_to_fal_once_a_muse_job_exists(self):
+        base, seen = self._serve_fal()
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._fal_env(tmp, base)
+            env.update(self._muse(tmp, "Path(job.group(1)).write_text('job-9')\nsys.exit(1)\n"))
+            with mock.patch.object(yoyo, "quota_for_agent", return_value={"blocked": False}):
+                code, stdout, stderr = self.run_cli(
+                    ["videogen", "x", "--out", str(Path(tmp) / "c.mp4"), "--model", "fal-ai/test", "--json"], env=env)
+
+            self.assertEqual(code, 1)
+            self.assertEqual(json.loads(stdout)["job_id"], "job-9")
+            self.assertEqual(seen, [])
+
+            # With no job, the same route is free to try fal.
+            env.update(self._muse(tmp, "sys.exit(1)\n"))
+            with mock.patch.object(yoyo, "quota_for_agent", return_value={"blocked": False}):
+                code, stdout, stderr = self.run_cli(
+                    ["videogen", "x", "--out", str(Path(tmp) / "c.mp4"), "--model", "fal-ai/test", "--json"], env=env)
+            self.assertEqual(code, 0, stderr)
+            self.assertEqual([step["agent"] for step in json.loads(stdout)["routing"]], ["muse", "fal"])
+
+    def test_fal_queue_round_trip_keeps_the_key_secret(self):
+        base, seen = self._serve_fal()
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "c.mp4"
+            code, stdout, stderr = self.run_cli(
+                ["videogen", "x", "--agent", "fal", "--model", "fal-ai/test/i2v", "--out", str(out), "--duration", "4",
+                 "--image", str(self.REF), "--agent-arg", "aspect_ratio=null", "--agent-arg", "seed=3", "--json"],
+                env=self._fal_env(tmp, base))
+
+            self.assertEqual(code, 0, stderr)
+            payload = json.loads(stdout)
+            self.assertEqual((payload["agent"], payload["job_id"]), ("fal", "req-1"))
+            method, path, auth, body = seen[0]
+            self.assertEqual((method, path, auth), ("POST", "/fal-ai/test/i2v", f"Key {self.KEY}"))
+            self.assertTrue(body["image_url"].startswith("data:image/png;base64,"))
+            self.assertEqual((body["duration"], body["seed"]), ("4", 3))
+            self.assertNotIn("aspect_ratio", body)
+            self.assertIsNone(seen[-1][2])  # the file download carries no key
+            ledger = "".join(p.read_text(errors="replace") for p in (Path(tmp) / "state").rglob("*") if p.is_file())
+            for text in (stdout, stderr, ledger):
+                self.assertNotIn(self.KEY, text)
+            self.assertEqual(self._records(tmp)[0]["job_id"], "req-1")
+
+            # An error body that echoes the key is redacted.
+            base, _ = self._serve_fal(fail_submit=True)
+            code, stdout, stderr = self.run_cli(
+                ["videogen", "x", "--agent", "fal", "--model", "fal-ai/test", "--out", str(out), "--json"],
+                env=self._fal_env(tmp, base))
+            self.assertEqual(code, 1)
+            self.assertIn("HTTP 401", stdout)
+            self.assertNotIn(self.KEY, stdout + stderr)
+
+    def test_fal_key_file_must_be_private(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._muse(tmp, "")
+            key_file = Path(tmp) / "fal.env"
+            key_file.write_text(f"export FAL_KEY='{self.KEY}'\n")
+            key_file.chmod(0o644)
+            with mock.patch.dict(os.environ, {"YOYO_CONFIG": env["YOYO_CONFIG"]}):
+                os.environ.pop("FAL_KEY", None)
+                with self.assertRaisesRegex(yoyo.YoyoError, "chmod 600"):
+                    yoyo.fal_key()
+                key_file.chmod(0o600)
+                self.assertEqual(yoyo.fal_key(), self.KEY)
 
 
 class SkillGuardTests(CliTestCase):

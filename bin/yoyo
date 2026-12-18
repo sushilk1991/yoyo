@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator
 
 
-VERSION = "0.36.1"
+VERSION = "0.37.0"
 # The implicit deadline renews on captured activity, bounded by an absolute
 # ceiling. Caller-chosen task budgets and buffered agents remain hard kills.
 DEFAULT_TIMEOUT_SECONDS = 14400
@@ -507,7 +507,7 @@ def positive_env_int(name: str, default: int) -> int:
 # runaway recursion, not an authentication boundary: anything with a shell can
 # rewrite its own environment.
 DEFAULT_MAX_DEPTH = 3
-DELEGATING_COMMANDS = ("ask", "loop", "review", "research", "imagegen")
+DELEGATING_COMMANDS = ("ask", "loop", "review", "research", "imagegen", "videogen")
 
 
 def delegation_depth() -> int:
@@ -550,6 +550,9 @@ def parent_provenance() -> dict[str, Any]:
 
 def delegate_env(trace_id: Any, run_id: str | None) -> dict[str, str]:
     env = os.environ.copy()
+    # yoyo's own fal key is for yoyo's HTTP calls; no delegate needs it, and
+    # one that printed it would put it in the ledger and the envelope.
+    env.pop("FAL_KEY", None)
     env["YOYO_DEPTH"] = str(delegation_depth() + 1)
     if trace_id:
         env["YOYO_PARENT_TRACE_ID"] = str(trace_id)
@@ -5107,6 +5110,542 @@ def cmd_imagegen(args: argparse.Namespace) -> int:
     raise YoyoError(f"imagegen made no image: {tried}")
 
 
+# --- videogen ---------------------------------------------------------------
+# The same shape as imagegen, with one difference that drives the rest: every
+# generate call is a paid render that outlives a minute, so the job id is
+# recorded in the run ledger the moment it exists, `--resume RUN_ID` only ever
+# fetches that job, and no route moves to another vendor once a job exists.
+VIDEO_RATIOS = ("16:9", "9:16", "4:3", "3:4", "1:1", "21:9")
+VIDEO_REF_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp", ".gif")
+VIDEO_DURATION_TOLERANCE_S = 1.5
+VIDEO_RATIO_TOLERANCE = 0.03
+MUSE_VIDEO_DURATION = (4, 30)
+MUSE_VIDEO_MAX_IMAGES = 20
+VIDEOGEN_RECORD = "videogen.json"
+VIDEO_JOB_FILE = "job_id.txt"
+VIDEO_JOB_RE = re.compile(r"^JOB_ID:\s*([A-Za-z0-9_.:-]{1,200})\s*$", re.MULTILINE)
+FAL_QUEUE_URL = "https://queue.fal.run"
+
+
+def probe_video(path: Path) -> dict[str, Any]:
+    """What ffprobe says the file is; YoyoError when it is not a video."""
+    try:
+        proc = subprocess.run(
+            ["ffprobe", "-v", "error", "-print_format", "json", "-show_streams", "-show_format", str(path)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60, check=False)
+        data = json.loads(proc.stdout or "{}") if proc.returncode == 0 else {}
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
+        raise YoyoError(f"ffprobe could not read {path}: {exc}") from exc
+    streams = data.get("streams") or []
+    video = next((s for s in streams if s.get("codec_type") == "video"), None)
+    if video is None:
+        raise YoyoError(f"File at {path} has no video stream; it is not a playable clip")
+    raw = (data.get("format") or {}).get("duration") or video.get("duration")
+    try:
+        duration = round(float(raw), 3)
+    except (TypeError, ValueError):
+        duration = None
+    return {
+        "duration_s": duration,
+        "width": int(video.get("width") or 0),
+        "height": int(video.get("height") or 0),
+        "video_codec": video.get("codec_name"),
+        "has_audio": any(s.get("codec_type") == "audio" for s in streams),
+    }
+
+
+def video_mismatch(info: dict[str, Any], duration: int | None, ratio: str | None) -> str | None:
+    """Why a real clip does not match the request, or None when it does."""
+    problems = []
+    if duration is not None:
+        have = info.get("duration_s")
+        if have is None or abs(have - duration) > VIDEO_DURATION_TOLERANCE_S:
+            problems.append(f"duration {have}s, asked {duration}s (±{VIDEO_DURATION_TOLERANCE_S}s)")
+    if ratio:
+        rw, rh = (int(part) for part in ratio.split(":"))
+        width, height = info.get("width") or 0, info.get("height") or 0
+        if not height or abs(width / height - rw / rh) > VIDEO_RATIO_TOLERANCE * (rw / rh):
+            problems.append(f"frame {width}x{height}, asked {ratio}")
+    return "; ".join(problems) or None
+
+
+def write_videogen_record(run_dir: Path | None, **fields: Any) -> None:
+    """Merge fields into the run's videogen.json — the never-pay-twice record."""
+    if run_dir is None:
+        return
+    path = run_dir / VIDEOGEN_RECORD
+    record = load_json_file(path) or {}
+    record.update(fields)
+    try:
+        atomic_write_text(path, json.dumps(record, ensure_ascii=False, indent=2))
+    except OSError as exc:
+        eprint(f"yoyo videogen: could not record the job in {path}: {exc}")
+
+
+def find_videogen_record(run_dir: Path) -> dict[str, Any] | None:
+    """The job record for a run id: its own, or a background run's child call's."""
+    record = load_json_file(run_dir / VIDEOGEN_RECORD)
+    if record and record.get("job_id"):
+        return record
+    trace = (run_meta(run_dir) or {}).get("trace_id")
+    if not trace:
+        return None
+    try:
+        siblings = sorted(runs_root().iterdir(), reverse=True)
+    except OSError:
+        return None
+    for sibling in siblings:
+        if sibling == run_dir or (run_meta(sibling) or {}).get("trace_id") != trace:
+            continue
+        record = load_json_file(sibling / VIDEOGEN_RECORD)
+        if record and record.get("job_id"):
+            return record
+    return None
+
+
+class VideoJob:
+    """The job id of one attempt, written to the ledger as soon as it is seen."""
+
+    def __init__(self, fields: dict[str, Any], job_id: str | None = None) -> None:
+        self.fields = fields
+        self.job_id = job_id
+        self.run_dir: Path | None = None
+        self.lock = threading.Lock()
+
+    def attach(self, run_dir: Path) -> None:
+        self.run_dir = run_dir
+        write_videogen_record(run_dir, **self.fields, job_id=self.job_id, state="started")
+
+    def note(self, job_id: str | None) -> None:
+        with self.lock:
+            if not job_id or job_id == self.job_id:
+                return
+            self.job_id = job_id
+            write_videogen_record(self.run_dir, job_id=job_id, state="rendering")
+            if self.run_dir is not None:
+                eprint(f"yoyo videogen: job {job_id} recorded; if this call dies, run: yoyo videogen --resume {self.run_dir.name}")
+
+    def watch(self, path: Path) -> Any:
+        """Poll the worker's job-id file in a thread; returns the stop function."""
+        stop = threading.Event()
+
+        def read() -> None:
+            try:
+                match = re.match(r"\s*(?:JOB_ID:\s*)?([A-Za-z0-9_.:-]{1,200})\s*$", path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError):
+                return
+            self.note(match.group(1) if match else None)
+
+        def loop() -> None:
+            while not stop.wait(1.0):
+                read()
+
+        thread = threading.Thread(target=loop, daemon=True)
+        thread.start()
+
+        def finish() -> None:
+            stop.set()
+            thread.join(5)
+            read()
+
+        return finish
+
+    def stamp(self, result: dict[str, Any]) -> dict[str, Any]:
+        if self.job_id:
+            result["job_id"] = self.job_id
+        if self.run_dir is not None:
+            result["run_id"] = self.run_dir.name
+        return result
+
+
+def resolve_video_path(raw: str, cwd: str) -> Path:
+    path = Path(raw).expanduser()
+    return path if path.is_absolute() else resolve_cwd(cwd) / path
+
+
+def build_videogen_prompt(args: argparse.Namespace, target: Path, refs: list[Path], job_file: Path) -> str:
+    settings = [f'ratio "{args.ratio}"']
+    if args.duration is not None:
+        settings.append(f"duration {args.duration}")
+    if refs:
+        settings.append("reference_image_paths " + json.dumps([str(ref) for ref in refs]))
+    parts = [
+        "You are being called as a video-generation worker.",
+        "Make the requested clip with your video_generation tool (Meta's video model).",
+        "Hard constraints:",
+        '- Call video_generation with operation "generate" exactly ONCE. Each generate makes a new paid video: never call '
+        "generate a second time for any reason, not to retry, not after an error, not to improve a weak result. "
+        "Do not review frames or regenerate shots.",
+        f"- The moment that call returns a job ID, write only the job ID to {job_file} before doing anything else.",
+        '- If the call ends before the render finishes, call operation "status" with that job_id about every 20 seconds '
+        'until it is finished, then operation "download" with the job_id.',
+        "- Do NOT make the video with code: no ffmpeg slideshow, no Remotion, no programmatic or stitched video. "
+        "If no video_generation tool is available, create nothing, state that clearly, and exit non-zero.",
+        f"- Copy the single finished MP4 from generated_videos/ to exactly this path: {target}",
+        "- Report the file's byte size, then end your reply with a line `JOB_ID: <the job id>`.",
+        f"Call settings: {', '.join(settings)}.",
+    ]
+    if refs:
+        names = ", ".join(f"@Image{index} is {ref.name}" for index, ref in enumerate(refs, 1))
+        parts.append(f"Reference images, named in the prompt as @Image1, @Image2…: {names}.")
+    return "\n".join(parts) + f"\n\nVideo prompt:\n{args.prompt_text}\n"
+
+
+def build_video_resume_prompt(job_id: str, target: Path) -> str:
+    return "\n".join([
+        "You are being called as a video-download worker for a render that already exists.",
+        f'Use your video_generation tool with only operation "status" and operation "download", job_id "{job_id}".',
+        'Never call operation "generate": that makes a new paid video. If the job failed or is unknown, say so and exit non-zero.',
+        '- Call "status" about every 20 seconds until the job is finished, then "download".',
+        f"- Copy the downloaded MP4 from generated_videos/ to exactly this path: {target}",
+        f"- Report the file's byte size, then end your reply with a line `JOB_ID: {job_id}`.",
+    ]) + "\n"
+
+
+def finish_video(result: dict[str, Any], staged: Path, out: Path, args: argparse.Namespace) -> dict[str, Any]:
+    """Verify the staged clip with ffprobe and publish it; never trust the worker's report.
+
+    A real clip that misses the asked duration or shape is still published —
+    it was paid for — but the result is unverified and carries the reason.
+    """
+    try:
+        if not staged.is_file() or staged.stat().st_size < MIN_IMAGE_BYTES:
+            raise YoyoError(f"Video not created: {out}")
+        info = probe_video(staged)
+        publish_image(staged, out)
+    except (YoyoError, OSError) as exc:
+        result["error"] = str(exc)
+        return result
+    mismatch = video_mismatch(info, args.duration, args.ratio)
+    result.update(out=str(out), bytes=out.stat().st_size, video=info, verified=mismatch is None)
+    if mismatch:
+        result["error"] = f"clip does not match the request: {mismatch} (kept at {out})"
+    return result
+
+
+def staged_video(stage: Path, target: Path) -> Path:
+    """The worker's copy, else the newest MP4 its tool left in generated_videos/."""
+    if target.is_file():
+        return target
+    made = sorted((stage / "generated_videos").glob("*.mp4"), key=lambda p: p.stat().st_mtime)
+    return made[-1] if made else target
+
+
+def run_videogen_muse(
+    agent: str, args: argparse.Namespace, out: Path, refs: list[Path], agents: dict[str, AgentSpec],
+    job_id: str | None = None,
+) -> dict[str, Any]:
+    """One Muse worker call in private scratch: generate, or with job_id only fetch."""
+    job = VideoJob({"agent": agent, "out": str(out), "ratio": args.ratio, "duration": args.duration}, job_id)
+    with _agent_temp_dir() as stage:
+        stage = stage.resolve()  # match the --workspace Muse sandboxes (macOS /var -> /private/var)
+        target = stage / out.name
+        staged_refs = []
+        for index, ref in enumerate(refs, 1):
+            staged_refs.append(stage / f"image{index}{ref.suffix.lower()}")
+            shutil.copyfile(ref, staged_refs[-1])
+        job_file = stage / VIDEO_JOB_FILE
+        if job_id is None:
+            prompt = build_videogen_prompt(args, target, staged_refs, job_file)
+        else:
+            prompt = build_video_resume_prompt(job_id, target)
+        call_args = imagegen_exec_args(args, agent, target)
+        call_args._on_call_journal = job.attach
+        finish = job.watch(job_file) if not args.dry_run else (lambda: None)
+        try:
+            result = execute_agent_call(agent, call_args, prompt, agents)
+        finally:
+            finish()
+        found = VIDEO_JOB_RE.findall(str(result.get("stdout") or ""))
+        if job.job_id is None and found:
+            job.note(found[-1])
+        job.stamp(result)
+        if args.dry_run or int(result.get("exit_code", 1)) != 0:
+            return result
+        finish_video(result, staged_video(stage, target), out, args)
+    write_videogen_record(job.run_dir, state="done" if result.get("out") else "failed",
+                          verified=bool(result.get("verified")), error=result.get("error"))
+    return result
+
+
+def fal_key() -> str:
+    key = os.environ.get("FAL_KEY", "").strip()
+    path = config_path().parent / "fal.env"
+    if not key and path.is_file():
+        if path.stat().st_mode & 0o077:
+            raise YoyoError(f"{path} is readable by other users; run: chmod 600 {path}")
+        for line in path.read_text(encoding="utf-8").splitlines():
+            name, sep, value = line.strip().removeprefix("export ").partition("=")
+            if sep and name.strip() == "FAL_KEY":
+                key = value.strip().strip("\"'")
+    if not key:
+        raise YoyoError(f"--agent fal needs an API key: set FAL_KEY or write FAL_KEY=... to {path} (chmod 600)")
+    return key
+
+
+def fal_input(args: argparse.Namespace, refs: list[Path]) -> dict[str, Any]:
+    """The generic fal video input; --agent-arg KEY=JSON adds, replaces, or (null) drops a field."""
+    body: dict[str, Any] = {"prompt": args.prompt_text}
+    uris = []
+    for ref in refs:
+        mime = "image/jpeg" if ref.suffix.lower() in (".jpg", ".jpeg") else f"image/{ref.suffix.lower()[1:]}"
+        uris.append(f"data:{mime};base64," + base64.b64encode(ref.read_bytes()).decode("ascii"))
+    if uris:
+        body["image_url"] = uris[0]
+    if len(uris) > 1:
+        body["image_urls"] = uris
+    if args.duration is not None:
+        body["duration"] = str(args.duration)
+    if args.ratio:
+        body["aspect_ratio"] = args.ratio
+    for item in args.agent_arg or []:
+        name, sep, raw = item.partition("=")
+        if not sep or not name:
+            raise YoyoError(f"--agent-arg for fal takes KEY=VALUE input fields, got {item!r}")
+        try:
+            value = json.loads(raw)
+        except json.JSONDecodeError:
+            value = raw
+        if value is None:
+            body.pop(name, None)
+        else:
+            body[name] = value
+    return body
+
+
+def fal_request(method: str, url: str, key: str | None, body: dict[str, Any] | None = None,
+                dest: Path | None = None) -> dict[str, Any]:
+    """One fal HTTP call; the key goes only in the header and never into an error."""
+    import urllib.error
+    import urllib.request
+
+    headers = {"Accept": "application/json"}
+    if key:
+        headers["Authorization"] = f"Key {key}"
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=120) as response:
+            if dest is not None:
+                with dest.open("wb") as handle:
+                    shutil.copyfileobj(response, handle)
+                return {}
+            payload = json.loads(response.read() or b"{}")
+    except urllib.error.HTTPError as exc:
+        detail = exc.read(400).decode("utf-8", "replace")
+        message = f"fal {method} {url} -> HTTP {exc.code}: {detail}"
+        raise YoyoError(message.replace(key, "<redacted>") if key else message) from None
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        message = f"fal {method} {url} failed: {exc}"
+        raise YoyoError(message.replace(key, "<redacted>") if key else message) from None
+    return payload if isinstance(payload, dict) else {"output": payload}
+
+
+def fal_video_url(output: dict[str, Any]) -> str | None:
+    video = output.get("video")
+    if isinstance(video, dict) and isinstance(video.get("url"), str):
+        return video["url"]
+    videos = output.get("videos")
+    if isinstance(videos, list) and videos and isinstance(videos[0], dict) and isinstance(videos[0].get("url"), str):
+        return videos[0]["url"]
+    return None
+
+
+def run_videogen_fal(args: argparse.Namespace, out: Path, refs: list[Path], record: dict[str, Any] | None = None) -> dict[str, Any]:
+    """fal's queue API: submit (or, from a record, only fetch), poll, download, verify."""
+    model = (record or {}).get("model") or args.model
+    base = os.environ.get("YOYO_FAL_QUEUE_URL", FAL_QUEUE_URL).rstrip("/")
+    submit_url = f"{base}/{model}"
+    result: dict[str, Any] = {"agent": "fal", "model": model, "trace_id": args.trace_id, "exit_code": 0}
+    if args.dry_run:
+        body = fal_input(args, refs)
+        shown = {k: (v[:48] + "…" if isinstance(v, str) and v.startswith("data:") else v) for k, v in body.items()}
+        return {**result, "command": ["POST", submit_url], "prompt": json.dumps(shown, indent=2) + "\n"}
+    key = fal_key()
+    started = time.monotonic()
+    fields = {"agent": "fal", "model": model, "out": str(out), "ratio": args.ratio, "duration": args.duration}
+    run_dir = journal_call_start("fal", ["fal", model], args, resolve_cwd(args.cwd),
+                                 args.prompt_text or f"resume {record and record.get('job_id')}", "fal")
+    job = VideoJob(fields)
+    if run_dir is not None:
+        job.attach(run_dir)
+    try:
+        if record is None:
+            submitted = fal_request("POST", submit_url, key, fal_input(args, refs))
+            if not submitted.get("request_id"):
+                raise YoyoError(f"fal returned no request_id: {json.dumps(submitted)[:300]}")
+            # The queue URLs fal returns are the documented ones for sub-path model ids.
+            urls = {"status_url": submitted.get("status_url") or f"{submit_url}/requests/{submitted['request_id']}/status",
+                    "response_url": submitted.get("response_url") or f"{submit_url}/requests/{submitted['request_id']}"}
+            write_videogen_record(run_dir, **urls)
+            job.note(str(submitted["request_id"]))
+        else:
+            urls = {"status_url": record["status_url"], "response_url": record["response_url"]}
+            write_videogen_record(run_dir, **urls)
+            job.note(str(record["job_id"]))
+        # The key goes only to the queue's own origin, never to a returned URL elsewhere.
+        origin = (re.match(r"^https?://[^/]+", base) or [base])[0]
+        auth = {name: key if url.startswith(origin + "/") else None for name, url in urls.items()}
+        poll = positive_env_seconds("YOYO_FAL_POLL_SECONDS", 5)
+        last = None
+        while True:
+            status = fal_request("GET", urls["status_url"], auth["status_url"])
+            state = status.get("status")
+            if state != last and not args.quiet:
+                eprint(f"yoyo videogen: fal {state}")
+            last = state
+            if status.get("error"):
+                raise YoyoError(f"fal job failed: {status.get('error')}")
+            if state == "COMPLETED":
+                break
+            if time.monotonic() - started > args.timeout:
+                raise YoyoError(f"fal job still {state} after {args.timeout:g}s")
+            time.sleep(poll)
+        output = fal_request("GET", urls["response_url"], auth["response_url"])
+        url = fal_video_url(output)
+        if not url:
+            raise YoyoError(f"fal result has no video url: {json.dumps(output)[:300]}")
+        with _agent_temp_dir() as stage:
+            staged = stage / out.name
+            fal_request("GET", url, None, dest=staged)
+            finish_video(result, staged, out, args)
+    except (YoyoError, OSError) as exc:
+        result["error"] = str(exc).replace(key, "<redacted>")
+    if result.get("error") and not result.get("out"):
+        result["exit_code"] = 1
+    result["duration_s"] = round(time.monotonic() - started, 3)
+    write_videogen_record(run_dir, state="done" if result.get("out") else "failed",
+                          verified=bool(result.get("verified")), error=result.get("error"))
+    journal_call_finish(run_dir, {"exit_code": result["exit_code"], "duration_s": result["duration_s"],
+                                  **({"error": result["error"]} if result.get("error") else {})})
+    return job.stamp(result)
+
+
+def emit_videogen_result(result: dict[str, Any], as_json: bool) -> int:
+    """Print the outcome; 0 only for a published clip that matches the request."""
+    ok = bool(result.get("verified"))
+    if as_json:
+        print(json.dumps(slim_result_for_emission(result), ensure_ascii=False))
+    else:
+        if ok and str(result.get("stdout") or "").strip():
+            print(str(result["stdout"]).rstrip())
+        info = result.get("video") or {}
+        if result.get("out"):
+            audio = "audio" if info.get("has_audio") else "no audio"
+            print(f"video: {result['out']} ({result['bytes']} bytes, {info.get('duration_s')}s, "
+                  f"{info.get('width')}x{info.get('height')}, {audio}) via {result.get('agent')}")
+        if not ok:
+            eprint(f"yoyo videogen: {imagegen_failure_detail(result)}")
+        eprint(f"trace_id={result.get('trace_id')}")
+    if not ok and result.get("job_id") and result.get("run_id"):
+        eprint(f"yoyo videogen: job {result['job_id']} exists; fetch it with: yoyo videogen --resume {result['run_id']}")
+    return 0 if ok else 1
+
+
+def videogen_candidates(args: argparse.Namespace, agents: dict[str, AgentSpec]) -> list[str]:
+    # fal is pay-per-call with no default model, so auto reaches it only with --model.
+    names = (["muse"] + (["fal"] if args.model else [])) if args.agent == "auto" else [args.agent]
+    for name in names:
+        if name == "fal":
+            if not args.model:
+                raise YoyoError("--agent fal needs --model <fal model id>, e.g. fal-ai/kling-video/v2.1/master/image-to-video")
+        elif name not in agents:
+            raise YoyoError(f"Unknown agent {name!r}. Known agents: {', '.join(sorted(agents))}, fal")
+    return names
+
+
+def cmd_videogen(args: argparse.Namespace) -> int:
+    agents = load_agents()
+    if args.timeout <= 0:
+        raise YoyoError("--timeout must be greater than 0")
+    record = None
+    if args.resume:
+        if args.prompt_text or args.image:
+            raise YoyoError("--resume fetches an existing job; it takes no prompt or --image")
+        record = find_videogen_record(run_dir_for(args.resume))
+        if record is None:
+            raise YoyoError(f"run {args.resume} recorded no video job id; there is nothing to fetch")
+        args.out = args.out or record.get("out")
+        args.ratio = args.ratio or record.get("ratio")
+        args.duration = args.duration if args.duration is not None else record.get("duration")
+        candidates = [str(record.get("agent"))]
+        if candidates[0] != "fal" and candidates[0] not in agents:
+            raise YoyoError(f"run {args.resume} used agent {candidates[0]!r}, which is not configured here")
+    else:
+        if not args.prompt_text or not args.prompt_text.strip():
+            raise YoyoError("videogen requires a non-empty video prompt")
+        args.ratio = args.ratio or "9:16"
+        candidates = videogen_candidates(args, agents)
+    if not args.out:
+        raise YoyoError("videogen needs --out PATH.mp4")
+    out = resolve_video_path(args.out, args.cwd)
+    if out.suffix.lower() != ".mp4":
+        raise YoyoError(f"Unsupported video extension {out.suffix!r} for --out; use .mp4")
+    if not out.parent.is_dir():
+        raise YoyoError(f"Output directory does not exist: {out.parent}")
+    refs = [resolve_video_path(raw, args.cwd) for raw in args.image or []]
+    for ref in refs:
+        if not ref.is_file() or ref.suffix.lower() not in VIDEO_REF_SUFFIXES:
+            raise YoyoError(f"--image must be an existing {'/'.join(VIDEO_REF_SUFFIXES)} file: {ref}")
+    if args.duration is not None and args.duration < 1:
+        raise YoyoError("--duration must be a positive number of seconds")
+    if "muse" in candidates and not args.resume:
+        low, high = MUSE_VIDEO_DURATION
+        if args.duration is not None and not low <= args.duration <= high:
+            raise YoyoError(f"Muse renders {low} to {high} seconds; got --duration {args.duration}")
+        if len(refs) > MUSE_VIDEO_MAX_IMAGES:
+            raise YoyoError(f"Muse takes at most {MUSE_VIDEO_MAX_IMAGES} reference images")
+    if not args.dry_run and not shutil.which("ffprobe"):
+        raise YoyoError("videogen verifies every clip with ffprobe; install ffmpeg first")
+
+    if getattr(args, "background", False) and not args.dry_run:
+        return start_background_run(args)
+
+    def attempt(name: str) -> dict[str, Any]:
+        if name == "fal":
+            return run_videogen_fal(args, out, refs, record)
+        # In auto mode --model names the fal model, not a Muse one.
+        muse_args = argparse.Namespace(**{**vars(args), "model": None if args.agent == "auto" else args.model})
+        return run_videogen_muse(name, muse_args, out, refs, agents, record and str(record["job_id"]))
+
+    if args.dry_run:
+        result = attempt(candidates[0])
+        result["route"] = candidates
+        emit_dry_run_result(result, args.json)
+        return 0
+
+    routing: list[dict[str, Any]] = []
+    for index, name in enumerate(candidates):
+        step: dict[str, Any] = {"agent": name}
+        if name != "fal" and len(candidates) > 1:
+            if not shutil.which(agents[name].command[0]):
+                routing.append({**step, "reason": "missing"})
+                continue
+            probe_timeout = positive_env_seconds("YOYO_QUOTA_TIMEOUT", MODEL_PROBE_SECONDS)
+            if route_is_blocked(quota_for_agent(name, out.parent, probe_timeout, agents)):
+                routing.append({**step, "reason": "blocked"})
+                continue
+        try:
+            result = attempt(name)
+        except (YoyoError, OSError) as exc:
+            result = {"agent": name, "exit_code": 1, "error": f"could not run: {exc}", "trace_id": args.trace_id}
+        routing.append({**step, "reason": "generated" if result.get("out") else "failed",
+                        "detail": None if result.get("out") else imagegen_failure_detail(result)})
+        result["routing"] = routing
+        # Never pay twice: once a job exists, or a render may have started
+        # unseen (a timeout or a kill mid-call), no other route is tried.
+        maybe_paid = result.get("job_id") or result.get("timed_out") or result.get("idle_timed_out") \
+            or result.get("killed_by_signal")
+        if result.get("out") or maybe_paid or index + 1 == len(candidates):
+            return emit_videogen_result(result, args.json)
+        eprint(f"yoyo videogen: {name} failed ({routing[-1]['detail']}) before any job existed; trying {candidates[index + 1]}")
+    tried = "; ".join(f"{step['agent']} {step['reason']}" for step in routing)
+    raise YoyoError(f"videogen made no video: {tried}")
+
+
 def loop_task_text(args: argparse.Namespace) -> str:
     if args.input and args.prompt:
         raise YoyoError("Pass the loop task as positional text or --input, not both")
@@ -9611,6 +10150,27 @@ def build_parser() -> argparse.ArgumentParser:
     imagegen.add_argument("--dry-run", action="store_true", help="Print command and rendered prompt without running")
     imagegen.add_argument("--background", action="store_true", help="Detach the imagegen run and record it in the run ledger (poll with `yoyo wait`)")
     imagegen.set_defaults(func=cmd_imagegen, use_stdin_context=False)
+
+    videogen = sub.add_parser("videogen", help="Generate a video clip via Muse Video (or fal with --model); verified with ffprobe")
+    videogen.add_argument("prompt_text", nargs="?", help="Video prompt (quote it); put spoken lines in double quotes")
+    videogen.add_argument("--out", help="Output video path (.mp4)")
+    videogen.add_argument("--image", action="append", help="Reference image, repeatable; the Nth is @ImageN in the prompt")
+    videogen.add_argument("--duration", type=int, help="Clip length in whole seconds (Muse: 4-30, default 10)")
+    videogen.add_argument("--ratio", choices=VIDEO_RATIOS, help="Frame shape (default 9:16)")
+    videogen.add_argument("--agent", default="auto", help="muse, fal, or auto (default): muse, then fal only when --model is given and muse failed before any job existed")
+    videogen.add_argument("--model", help="fal model id for --agent fal/auto, e.g. fal-ai/kling-video/v2.1/master/image-to-video; a Muse model with --agent muse")
+    videogen.add_argument("--agent-arg", action="append", help="muse: a raw CLI argument; fal: an input field KEY=JSON (null drops a default field)")
+    videogen.add_argument("--resume", metavar="RUN_ID", help="Only fetch the job that run recorded (status/download); never generates")
+    videogen.add_argument("--cwd", default=os.getcwd())
+    videogen.add_argument("--caller", default=os.environ.get("YOYO_CALLER", "unknown"))
+    videogen.add_argument("--trace-id", default=os.environ.get("YOYO_TRACE_ID") or uuid.uuid4().hex)
+    videogen.add_argument("--timeout", type=float, action=TaskTimeoutAction, default=default_timeout())
+    videogen.add_argument("--max-output-bytes", type=int, default=int(os.environ.get("YOYO_MAX_OUTPUT_BYTES", str(DEFAULT_MAX_OUTPUT_BYTES))))
+    videogen.add_argument("--quiet", action="store_true", help="Suppress the periodic progress heartbeat on stderr")
+    videogen.add_argument("--json", action="store_true", help="Emit a JSON result envelope")
+    videogen.add_argument("--dry-run", action="store_true", help="Print command and rendered prompt without running")
+    videogen.add_argument("--background", action="store_true", help="Detach the run and record it in the run ledger (poll with `yoyo wait`)")
+    videogen.set_defaults(func=cmd_videogen, use_stdin_context=False)
 
     loop = sub.add_parser("loop", help="Run a task as repeated fresh-context agent iterations with a shared state file")
     loop.add_argument(

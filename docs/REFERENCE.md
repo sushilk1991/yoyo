@@ -557,6 +557,29 @@ Muse runs in a private scratch workspace, not the `--out` directory. Its tool wr
 
 `--out` accepts `.png`, `.jpg`, `.jpeg`, and `.webp`; GIF and SVG exports are not supported by `yoyo imagegen`. OpenAI's [Image API documentation](https://developers.openai.com/api/docs/guides/image-generation) describes animated GIF and SVG generation with GPT Image 2.6 via `output_format`. That API is a separate, API-key-backed workflow; its format support does not establish support in the Codex built-in tool or in yoyo.
 
+## Video generation
+
+`yoyo videogen` makes one clip with a real video model and checks it with `ffprobe`. Muse Code's `video_generation` tool (Meta's Muse Video 2, on the Muse plan) is the default; it renders 4–30 s with sound (voice and room tone) and takes up to 20 reference images. A render takes one to three minutes.
+
+```bash
+yoyo videogen 'A woman (@Image1) films a selfie in her kitchen and says: "This app fixed my mornings."' \
+  --image ref.png --duration 8 --ratio 9:16 --out clip.mp4
+yoyo videogen "..." --agent fal --model fal-ai/kling-video/v2.1/master/image-to-video --image ref.png --out clip.mp4
+yoyo videogen --resume 20261218T133036-8ec385eb      # fetch an existing job; never generates
+```
+
+`--image` repeats; the Nth image is `@ImageN` in the prompt. `--ratio` is one of 16:9, 9:16 (default), 4:3, 3:4, 1:1, 21:9. Put spoken lines in double quotes. `--background`, `--json`, `--dry-run`, `--quiet`, `--cwd`, and `yoyo wait` work as for `imagegen`.
+
+**Never pay twice.** Every generate is a paid render, so:
+
+- The Muse worker is told to call generate exactly once and to write the job id to a file the moment it has it. yoyo watches that file and records the id in the run's `videogen.json` in the ledger, then prints `yoyo videogen --resume RUN_ID`. fal's `request_id` is recorded right after submit.
+- `--resume RUN_ID` (a call's run id, or a `--background` run id) reads that record and only runs status/download for the job.
+- `--agent auto` is Muse, then fal only when `--model` is given. It moves to fal only when Muse failed before any job existed; a recorded job id, a timeout, or a kill ends the route.
+
+**Verification.** yoyo publishes the clip to `--out` itself (a Muse worker runs in private scratch; references are copied in). `ffprobe` must find a video stream; the duration must be within ±1.5 s of `--duration` when given, and the frame shape within 3% of `--ratio`. The envelope's `video` reports `duration_s`, `width`, `height`, `video_codec`, and `has_audio`. A clip that misses duration or shape is still published (it was paid for) but exits 1 with the reason. A missing or non-video file fails. The worker may not draw a video with code (no ffmpeg slideshow, no Remotion).
+
+**fal.** `--agent fal --model ID` uses fal's queue HTTP API: submit, poll `status_url`, read `response_url`, download `video.url`. Reference images go as base64 data URIs (`image_url`, plus `image_urls` when there are several); `--duration` is sent as a string and `--ratio` as `aspect_ratio`. Models differ, so `--agent-arg KEY=JSON` adds or replaces an input field and `KEY=null` drops one. The key comes from `FAL_KEY` or `FAL_KEY=...` in `~/.config/yoyo/fal.env` (must be `chmod 600`). It is sent only to the queue's own origin, and never written to the ledger, the envelope, or an error.
+
 ## Custom agents
 
 Override or add agents in `~/.config/yoyo/agents.json`:
@@ -587,7 +610,7 @@ Override or add agents in `~/.config/yoyo/agents.json`:
 
 ## Nested delegation
 
-yoyo installs its skill into every agent home, so a delegate can call yoyo again. Each agent yoyo launches inherits `YOYO_DEPTH` (one more than its caller's), `YOYO_PARENT_TRACE_ID`, and `YOYO_PARENT_RUN_ID`, and every run record stores `depth`, `parent_trace_id`, and `parent_run_id`, so a nested call in the ledger names the call that launched it. `ask`, `loop`, `review`, `research`, `imagegen`, and `doctor --live` refuse to delegate at `YOYO_DEPTH` ≥ `YOYO_MAX_DEPTH` (default 3: you → agent → agent → agent), before spending anything; `--dry-run` and the commands that launch no agent work at any depth. This is a guard against runaway recursion, not a security boundary — anything with a shell can rewrite its own environment.
+yoyo installs its skill into every agent home, so a delegate can call yoyo again. Each agent yoyo launches inherits `YOYO_DEPTH` (one more than its caller's), `YOYO_PARENT_TRACE_ID`, and `YOYO_PARENT_RUN_ID`, and every run record stores `depth`, `parent_trace_id`, and `parent_run_id`, so a nested call in the ledger names the call that launched it. `ask`, `loop`, `review`, `research`, `imagegen`, `videogen`, and `doctor --live` refuse to delegate at `YOYO_DEPTH` ≥ `YOYO_MAX_DEPTH` (default 3: you → agent → agent → agent), before spending anything; `--dry-run` and the commands that launch no agent work at any depth. This is a guard against runaway recursion, not a security boundary — anything with a shell can rewrite its own environment.
 
 ## Durability
 

@@ -98,6 +98,10 @@ yoyo thread invite design grok && yoyo ask grok --thread design "Break the tie."
 
 # Bonus: real images via GPT-image
 yoyo imagegen "Hand-drawn architecture diagram, four boxes, bold arrows" --out arch.png
+
+# Video clips with sound via Muse Video 2 (or fal with --model), checked with ffprobe
+yoyo videogen 'A woman (@Image1) films a selfie in her kitchen and says: "This app fixed my mornings."' \
+  --image ref.png --duration 8 --out clip.mp4
 ```
 
 ## Agents
@@ -134,6 +138,7 @@ Optional Apple Silicon advice is available through `yoyo advise --file evidence.
 | `yoyo models codex\|claude` | Native account and model discovery, with no inference |
 | `yoyo advise --file evidence.json` | Optional local advisory checks; requires separate MLX setup |
 | `yoyo imagegen "..."` | Real raster images via Codex, falling back to Muse |
+| `yoyo videogen "..."` | Video clips with sound via Muse Video 2 or fal; `--resume RUN_ID` never pays twice |
 | `--session` / `--background` | Durable and detached calls |
 
 Full flags, the access model, custom agents, and design details: **[docs/REFERENCE.md](docs/REFERENCE.md)**.
