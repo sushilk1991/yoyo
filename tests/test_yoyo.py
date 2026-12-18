@@ -79,7 +79,7 @@ class YoyoTests(CliTestCase):
         code, stdout, stderr = self.run_cli(["--version"])
 
         self.assertEqual(code, 0, stderr)
-        self.assertEqual(stdout.strip(), "yoyo 0.37.0")
+        self.assertEqual(stdout.strip(), "yoyo 0.38.0")
 
     def test_custom_agent_receives_rendered_prompt_on_stdin(self):
         env = {"YOYO_AGENT_ECHO": "python3 -c \"import sys; print(sys.stdin.read())\""}
@@ -5371,7 +5371,9 @@ class VideogenTests(CliTestCase):
         ) + body
         config = Path(tmp) / "agents.json"
         config.write_text(json.dumps({"agents": {"muse": {"kind": "muse", "command": [sys.executable, "-c", source]}}}))
-        return {"YOYO_CONFIG": str(config), "YOYO_STATE_DIR": str(Path(tmp) / "state")}
+        # Never reach a real flowctl or a real key on the host: either would spend money.
+        return {"YOYO_CONFIG": str(config), "YOYO_STATE_DIR": str(Path(tmp) / "state"), "YOYO_FLOWCTL": str(Path(tmp) / "no-flowctl"),
+                "REPLICATE_API_TOKEN": None, "FAL_KEY": None, "YOYO_REPLICATE_MODEL": None}
 
     def _records(self, tmp):
         return [json.loads(path.read_text()) for path in sorted((Path(tmp) / "state" / "runs").glob("*/videogen.json"))]
@@ -5420,10 +5422,96 @@ class VideogenTests(CliTestCase):
         self.addCleanup(server.shutdown)
         return f"http://127.0.0.1:{server.server_port}", seen
 
+    RKEY = "r8_test-secret-1a2b3c"
+
+    def _serve_replicate(self, *, fail_submit=False):
+        """A mock Replicate API; state["final"] is the status the prediction ends in."""
+        import http.server
+        import threading
+
+        seen, state = [], {"final": "succeeded"}
+        clip = self.CLIP.read_bytes()
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _send(self, code, payload, content_type="application/json"):
+                data = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers["Content-Length"]))
+                base = f"http://127.0.0.1:{self.server.server_port}"
+                if self.path == "/files":
+                    seen.append(("POST", self.path, self.headers.get("Authorization"), self.headers["Content-Type"]))
+                    return self._send(201, {"id": "f-1", "urls": {"get": f"{base}/files/f-1"}})
+                seen.append(("POST", self.path, self.headers.get("Authorization"), json.loads(raw)))
+                if fail_submit:
+                    return self._send(402, {"detail": f"no credit for {self.headers.get('Authorization')}"})
+                self._send(201, {"id": "pred-1", "status": "starting", "urls": {"get": "https://elsewhere.invalid/x"}})
+
+            def do_GET(self):
+                seen.append(("GET", self.path, self.headers.get("Authorization"), None))
+                base = f"http://127.0.0.1:{self.server.server_port}"
+                if self.path == "/delivery/clip.mp4":
+                    return self._send(200, clip, "video/mp4")
+                polls = sum(1 for item in seen if item[1] == "/predictions/pred-1")
+                if polls < 2:
+                    return self._send(200, {"id": "pred-1", "status": "processing"})
+                self._send(200, {"id": "pred-1", "status": state["final"], "error": None if state["final"] == "succeeded" else "boom",
+                                 "output": f"{base}/delivery/clip.mp4" if state["final"] == "succeeded" else None})
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_port}", seen, state
+
+    def _replicate_env(self, tmp, base):
+        env = self._muse(tmp, "sys.exit(9)\n")
+        env.update({"YOYO_REPLICATE_API_URL": base, "YOYO_REPLICATE_POLL_SECONDS": "0.01", "REPLICATE_API_TOKEN": self.RKEY})
+        return env
+
     def _fal_env(self, tmp, base):
         env = self._muse(tmp, "sys.exit(9)\n")
         env.update({"YOYO_FAL_QUEUE_URL": base, "YOYO_FAL_POLL_SECONDS": "0.01", "FAL_KEY": self.KEY})
         return env
+
+    def _flow(self, tmp, mode="ok", status=None):
+        """A fake flowctl; mode: ok, job-then-fail (exit 4 after the job file), or an exit code before any job."""
+        status = status or {"flow": {"signed_in": True, "credits": 8000}}
+        source = (
+            "import json, os, shutil, sys\n"
+            "from pathlib import Path\n"
+            "a = sys.argv[1:]\n"
+            f"open({str(Path(tmp) / 'flow.log')!r}, 'a').write(json.dumps(a) + '\\n')\n"
+            f"assert 'REPLICATE_API_TOKEN' not in os.environ and 'FAL_KEY' not in os.environ\n"
+            f"if a[0] == 'status':\n    print(json.dumps({status!r}))\n    sys.exit(0)\n"
+            "if a[1] == 'resume':\n"
+            "    job = json.loads(Path(a[2]).read_text())\n"
+            f"    shutil.copyfile({str(self.CLIP)!r}, job['out'])\n    print('{{}}')\n    sys.exit(0)\n"
+            "out = a[a.index('--out') + 1]\n"
+            f"mode = {mode!r}\n"
+            "if mode not in ('ok', 'job-then-fail', 'clip-then-fail'):\n    sys.stderr.write('flowctl: refused\\n')\n    sys.exit(int(mode))\n"
+            "Path(out[:-4] + '.job.json').write_text(json.dumps({'service': 'flow-video', 'project': 'p1', 'media_ids': ['m-1'], 'out': out}))\n"
+            "if mode == 'job-then-fail':\n    sys.stderr.write('flowctl: video m-1 still rendering\\n')\n    sys.exit(5)\n"
+            "if mode == 'clip-then-fail':\n"
+            f"    shutil.copyfile({str(self.CLIP)!r}, out)\n    sys.stderr.write('flowctl: start_psnr_db 12.3 dB (< 18)\\n')\n    sys.exit(4)\n"
+            f"shutil.copyfile({str(self.CLIP)!r}, out)\nprint('{{}}')\n"
+        )
+        script = Path(tmp) / "flowctl"
+        script.write_text(f"#!{sys.executable}\n" + source)
+        script.chmod(0o755)
+        return {"YOYO_FLOWCTL": str(script)}
+
+    def _flow_calls(self, tmp):
+        log = Path(tmp) / "flow.log"
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
     def test_rejects_bad_requests_before_any_call(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -5506,9 +5594,9 @@ class VideogenTests(CliTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "clip.mp4"
             # The id file in the same `JOB_ID:` form the reply uses still counts.
-            env = self._muse(tmp, "import os\nassert 'FAL_KEY' not in os.environ\n"
+            env = self._muse(tmp, "import os\nassert 'FAL_KEY' not in os.environ and 'REPLICATE_API_TOKEN' not in os.environ\n"
                                   "Path(job.group(1)).write_text('JOB_ID: job-7\\n')\nsys.exit(1)\n")
-            env["FAL_KEY"] = self.KEY
+            env.update(FAL_KEY=self.KEY, REPLICATE_API_TOKEN=self.RKEY)
             code, _, stderr = self.run_cli(["videogen", "x", "--out", str(out), "--duration", "4"], env=env)
             self.assertEqual(code, 1)
             run_id = re.search(r"--resume (\S+)", stderr).group(1)
@@ -5523,26 +5611,37 @@ class VideogenTests(CliTestCase):
             self.assertEqual((payload["job_id"], payload["out"]), ("job-7", str(out)))
             self.assertNotIn("exactly ONCE", (Path(tmp) / "muse.log").read_text().split("=====")[-2])
 
-    def test_auto_never_moves_to_fal_once_a_muse_job_exists(self):
-        base, seen = self._serve_fal()
+    def test_auto_never_moves_on_once_a_muse_job_exists(self):
+        base, seen, _ = self._serve_replicate()
         with tempfile.TemporaryDirectory() as tmp:
-            env = self._fal_env(tmp, base)
+            env = self._replicate_env(tmp, base)
             env.update(self._muse(tmp, "Path(job.group(1)).write_text('job-9')\nsys.exit(1)\n"))
             with mock.patch.object(yoyo, "quota_for_agent", return_value={"blocked": False}):
-                code, stdout, stderr = self.run_cli(
-                    ["videogen", "x", "--out", str(Path(tmp) / "c.mp4"), "--model", "fal-ai/test", "--json"], env=env)
+                code, stdout, stderr = self.run_cli(["videogen", "x", "--out", str(Path(tmp) / "c.mp4"), "--json"], env=env)
 
             self.assertEqual(code, 1)
             self.assertEqual(json.loads(stdout)["job_id"], "job-9")
             self.assertEqual(seen, [])
 
-            # With no job, the same route is free to try fal.
-            env.update(self._muse(tmp, "sys.exit(1)\n"))
+            # With no job, auto skips Flow (not installed here) and uses the default Replicate model.
+            env.update(self._muse(tmp, "sys.exit(1)\n"), REPLICATE_API_TOKEN=self.RKEY)
             with mock.patch.object(yoyo, "quota_for_agent", return_value={"blocked": False}):
-                code, stdout, stderr = self.run_cli(
-                    ["videogen", "x", "--out", str(Path(tmp) / "c.mp4"), "--model", "fal-ai/test", "--json"], env=env)
+                code, stdout, stderr = self.run_cli(["videogen", "x", "--out", str(Path(tmp) / "c.mp4"), "--image", str(self.REF),
+                                                     "--json"], env=env)
             self.assertEqual(code, 0, stderr)
-            self.assertEqual([step["agent"] for step in json.loads(stdout)["routing"]], ["muse", "fal"])
+            self.assertEqual([(s["agent"], s["reason"]) for s in json.loads(stdout)["routing"]],
+                             [("muse", "failed"), ("flow", "flowctl is not installed"), ("replicate", "generated")])
+            self.assertIn("skipping flow: flowctl is not installed", stderr)
+            self.assertEqual(seen[0][1], f"/models/{yoyo.REPLICATE_MODEL}/predictions")
+
+            # No Replicate key: auto says so and makes nothing.
+            seen.clear()
+            env["REPLICATE_API_TOKEN"] = None
+            with mock.patch.object(yoyo, "quota_for_agent", return_value={"blocked": False}):
+                code, stdout, stderr = self.run_cli(["videogen", "x", "--out", str(Path(tmp) / "c.mp4"), "--json"], env=env)
+            self.assertEqual(code, 1)
+            self.assertIn("skipping replicate: no key", stderr)
+            self.assertEqual(seen, [])
 
     def test_fal_queue_round_trip_keeps_the_key_secret(self):
         base, seen = self._serve_fal()
@@ -5585,9 +5684,184 @@ class VideogenTests(CliTestCase):
             with mock.patch.dict(os.environ, {"YOYO_CONFIG": env["YOYO_CONFIG"]}):
                 os.environ.pop("FAL_KEY", None)
                 with self.assertRaisesRegex(yoyo.YoyoError, "chmod 600"):
-                    yoyo.fal_key()
+                    yoyo.route_key("fal")
                 key_file.chmod(0o600)
-                self.assertEqual(yoyo.fal_key(), self.KEY)
+                self.assertEqual(yoyo.route_key("fal"), self.KEY)
+                (Path(tmp) / "replicate.env").write_text(f"REPLICATE_API_TOKEN={self.RKEY}\n")
+                (Path(tmp) / "replicate.env").chmod(0o600)
+                os.environ.pop("REPLICATE_API_TOKEN", None)
+                self.assertEqual(yoyo.route_key("replicate"), self.RKEY)
+
+    def test_replicate_round_trip_keeps_the_key_secret(self):
+        base, seen, _ = self._serve_replicate()
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "c.mp4"
+            code, stdout, stderr = self.run_cli(
+                ["videogen", "x", "--agent", "replicate", "--model", "owner/vid", "--out", str(out), "--duration", "4",
+                 "--image", str(self.REF), "--image-field", "start_image", "--agent-arg", "seed=3", "--json"],
+                env=self._replicate_env(tmp, base))
+
+            self.assertEqual(code, 0, stderr)
+            payload = json.loads(stdout)
+            self.assertEqual((payload["agent"], payload["job_id"], payload["model"]), ("replicate", "pred-1", "owner/vid"))
+            method, path, auth, body = seen[0]
+            self.assertEqual((method, path, auth), ("POST", "/models/owner/vid/predictions", f"Bearer {self.RKEY}"))
+            self.assertTrue(body["input"]["start_image"].startswith("data:image/png;base64,"))
+            self.assertEqual((body["input"]["duration"], body["input"]["aspect_ratio"], body["input"]["seed"]), (4, "9:16", 3))
+            self.assertEqual([item[1] for item in seen[1:]], ["/predictions/pred-1"] * 2 + ["/delivery/clip.mp4"])
+            self.assertIsNone(seen[-1][2])  # the file download carries no key
+            ledger = "".join(p.read_text(errors="replace") for p in (Path(tmp) / "state").rglob("*") if p.is_file())
+            for text in (stdout, stderr, ledger):
+                self.assertNotIn(self.RKEY, text)
+            self.assertEqual(self._records(tmp)[0]["job_id"], "pred-1")
+
+            # A pinned version posts to /predictions; an error body that echoes the key is redacted.
+            base, seen, _ = self._serve_replicate(fail_submit=True)
+            code, stdout, stderr = self.run_cli(
+                ["videogen", "x", "--agent", "replicate", "--model", "owner/vid:abc123", "--out", str(out), "--json"],
+                env=self._replicate_env(tmp, base))
+            self.assertEqual(code, 1)
+            self.assertEqual((seen[0][1], seen[0][3]["version"]), ("/predictions", "abc123"))
+            self.assertIn("HTTP 402", stdout)
+            self.assertNotIn(self.RKEY, stdout + stderr)
+
+    def test_a_key_never_follows_a_redirect_to_another_host(self):
+        import http.server
+        import threading
+
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                seen.append((self.headers.get("Host"), self.headers.get("Authorization")))
+                if self.path == "/same":
+                    self.send_response(302)
+                    self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/other")
+                elif self.path in ("/away", "/other") and len(seen) == 1:
+                    self.send_response(302)
+                    self.send_header("Location", f"http://localhost:{self.server.server_port}/file")
+                else:
+                    self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        port = server.server_port
+        yoyo.video_request("replicate", "GET", f"http://127.0.0.1:{port}/away", self.RKEY)
+        self.assertEqual(seen, [(f"127.0.0.1:{port}", f"Bearer {self.RKEY}"), (f"localhost:{port}", None)])
+        seen.clear()
+        yoyo.video_request("replicate", "GET", f"http://127.0.0.1:{port}/same", self.RKEY)
+        self.assertEqual([auth for _, auth in seen], [f"Bearer {self.RKEY}"] * 2)
+
+    def test_replicate_uploads_a_large_image_and_resume_only_polls(self):
+        base, seen, state = self._serve_replicate()
+        state["final"] = "failed"
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "c.mp4"
+            env = self._replicate_env(tmp, base)
+            with mock.patch.object(yoyo, "REPLICATE_DATA_URI_BYTES", 10):
+                code, stdout, stderr = self.run_cli(
+                    ["videogen", "x", "--agent", "replicate", "--model", "owner/vid", "--out", str(out),
+                     "--image", str(self.REF), "--json"], env=env)
+            self.assertEqual(code, 1)
+            payload = json.loads(stdout)
+            self.assertIn("replicate prediction failed: boom", payload["error"])
+            self.assertEqual(seen[0][:3], ("POST", "/files", f"Bearer {self.RKEY}"))
+            self.assertTrue(seen[0][3].startswith("multipart/form-data; boundary="))
+            self.assertEqual(seen[1][3]["input"]["image"], f"{base}/files/f-1")
+
+            seen.clear()
+            state["final"] = "succeeded"
+            code, stdout, stderr = self.run_cli(["videogen", "--resume", payload["run_id"], "--json"], env=env)
+            self.assertEqual(code, 0, stderr)
+            self.assertEqual((json.loads(stdout)["job_id"], json.loads(stdout)["out"]), ("pred-1", str(out)))
+            self.assertEqual({item[0] for item in seen}, {"GET"})
+
+
+    def test_flow_records_its_job_and_resume_only_resumes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "c.mp4"
+            env = {**self._muse(tmp, ""), **self._flow(tmp, "job-then-fail")}
+            code, stdout, stderr = self.run_cli(
+                ["videogen", "she waves", "--agent", "flow", "--image", str(self.REF), "--duration", "4",
+                 "--out", str(out), "--json"], env=env)
+            self.assertEqual(code, 1)
+            payload = json.loads(stdout)
+            self.assertEqual(payload["job_id"], "m-1")
+            self.assertIn("flowctl exit 5", payload["error"])
+            [call] = self._flow_calls(tmp)
+            self.assertEqual(call[:2], ["video", "animate"])
+            self.assertEqual([call[call.index(f) + 1] for f in ("--model", "--aspect", "--length")], ["veo-lite", "9:16", "4"])
+            [record] = self._records(tmp)
+            self.assertEqual(record["flow_job"]["project"], "p1")
+
+            env.update(self._flow(tmp, "ok"))
+            code, stdout, stderr = self.run_cli(["videogen", "--resume", payload["run_id"], "--json"], env=env)
+            self.assertEqual(code, 0, stderr)
+            self.assertEqual((json.loads(stdout)["job_id"], json.loads(stdout)["out"]), ("m-1", str(out)))
+            self.assertEqual([c[:2] for c in self._flow_calls(tmp)], [["video", "animate"], ["video", "resume"]])
+
+    def test_flow_clip_that_flowctl_rejects_is_still_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "c.mp4"
+            env = {**self._muse(tmp, ""), **self._flow(tmp, "clip-then-fail")}
+            code, stdout, _ = self.run_cli(["videogen", "x", "--agent", "flow", "--image", str(self.REF), "--out", str(out),
+                                            "--json"], env=env)
+            payload = json.loads(stdout)
+            self.assertEqual((code, payload["verified"], payload["out"]), (1, False, str(out)))
+            self.assertIn("start_psnr_db 12.3 dB", payload["error"])
+            self.assertIn("clip kept at", payload["error"])
+            self.assertEqual(out.read_bytes(), self.CLIP.read_bytes())
+
+    def test_flow_refuses_what_it_cannot_render_before_any_call(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**self._muse(tmp, ""), **self._flow(tmp)}
+            for extra, message in ((["--duration", "5"], "Flow renders 4, 6, 8 seconds"), ([], "pass one --image")):
+                argv = ["videogen", "x", "--agent", "flow", "--out", str(Path(tmp) / "c.mp4"), "--json"] + extra
+                if extra:
+                    argv += ["--image", str(self.REF)]
+                code, stdout, _ = self.run_cli(argv, env=env)
+                self.assertEqual(code, 1)
+                self.assertIn(message, json.loads(stdout)["error"])
+            self.assertEqual(self._flow_calls(tmp), [])
+
+    def test_auto_moves_past_flow_only_when_it_certainly_made_nothing(self):
+        base, seen, _ = self._serve_replicate()
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "c.mp4"
+            argv = ["videogen", "x", "--image", str(self.REF), "--duration", "4", "--out", str(out), "--json"]
+            env = {**self._replicate_env(tmp, base), **self._muse(tmp, "sys.exit(1)\n"), "REPLICATE_API_TOKEN": self.RKEY}
+            with mock.patch.object(yoyo, "quota_for_agent", return_value={"blocked": False}):
+                # Signed out at submit (exit 3): nothing was made, so replicate runs.
+                env.update(self._flow(tmp, "3"))
+                code, stdout, stderr = self.run_cli(argv, env=env)
+                self.assertEqual(code, 0, stderr)
+                payload = json.loads(stdout)
+                self.assertEqual([(s["agent"], s["reason"]) for s in payload["routing"]],
+                                 [("muse", "failed"), ("flow", "failed"), ("replicate", "generated")])
+                self.assertIn("trying replicate", stderr)
+
+                # A generation failure (exit 4) may have spent credits: stop there.
+                seen.clear()
+                env.update(self._flow(tmp, "4"))
+                code, stdout, stderr = self.run_cli(argv, env=env)
+                self.assertEqual(code, 1)
+                self.assertEqual(json.loads(stdout)["agent"], "flow")
+                self.assertEqual(seen, [])
+
+                # Signed out per `flowctl status`: skipped and said so, without a submit.
+                env.update(self._flow(tmp, "ok", status={"flow": {"signed_in": False, "error": "signed out"}}))
+                code, stdout, stderr = self.run_cli(argv, env=env)
+                self.assertEqual(code, 0, stderr)
+                self.assertIn("skipping flow: Flow is not ready: signed out", stderr)
+                self.assertEqual([c[0] for c in self._flow_calls(tmp)][-1], "status")
 
 
 class SkillGuardTests(CliTestCase):

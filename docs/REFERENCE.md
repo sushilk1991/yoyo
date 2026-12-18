@@ -559,11 +559,13 @@ Muse runs in a private scratch workspace, not the `--out` directory. Its tool wr
 
 ## Video generation
 
-`yoyo videogen` makes one clip with a real video model and checks it with `ffprobe`. Muse Code's `video_generation` tool (Meta's Muse Video 2, on the Muse plan) is the default; it renders 4–30 s with sound (voice and room tone) and takes up to 20 reference images. A render takes one to three minutes.
+`yoyo videogen` makes one clip with a real video model and checks it with `ffprobe`. Routes: Muse Code's `video_generation` tool (Meta's Muse Video 2, on the Muse plan; 4–30 s with sound, up to 20 reference images), Google Flow through `flowctl`, Replicate, and fal. A render takes one to three minutes.
 
 ```bash
 yoyo videogen 'A woman (@Image1) films a selfie in her kitchen and says: "This app fixed my mornings."' \
   --image ref.png --duration 8 --ratio 9:16 --out clip.mp4
+yoyo videogen "..." --agent flow --image ref.png --duration 6 --out clip.mp4          # Veo 3.1 Lite on Flow credits
+yoyo videogen "..." --agent replicate --model kwaivgi/kling-v4-flash --image-field start_image --image ref.png --duration 5 --out clip.mp4
 yoyo videogen "..." --agent fal --model fal-ai/kling-video/v2.1/master/image-to-video --image ref.png --out clip.mp4
 yoyo videogen --resume 20261218T133036-8ec385eb      # fetch an existing job; never generates
 ```
@@ -574,11 +576,15 @@ yoyo videogen --resume 20261218T133036-8ec385eb      # fetch an existing job; ne
 
 - The Muse worker is told to call generate exactly once and to write the job id to a file the moment it has it. yoyo watches that file and records the id in the run's `videogen.json` in the ledger, then prints `yoyo videogen --resume RUN_ID`. fal's `request_id` is recorded right after submit.
 - `--resume RUN_ID` (a call's run id, or a `--background` run id) reads that record and only runs status/download for the job.
-- `--agent auto` is Muse, then fal only when `--model` is given. It moves to fal only when Muse failed before any job existed; a recorded job id, a timeout, or a kill ends the route.
+- `--agent auto` is Muse, then Flow, then Replicate (`--model` names the Replicate model). It moves on only when the route before certainly made no paid job: Muse failed before any job id; `flowctl` exited 2 (usage, or a spend over `--max-credits`), 3 (signed out), 6 (browser down) or 7 (busy). A recorded job id, any other `flowctl` failure, a timeout, or a kill ends the route. Auto skips, and says so, a route that is not set up here or cannot take the request: Muse missing or out of quota; `flowctl` missing, signed out or out of credits per `flowctl status`, or a request Flow cannot render (no `--image`, a duration other than 4/6/8, a ratio other than 16:9/9:16); no Replicate key. fal is never in auto.
 
 **Verification.** yoyo publishes the clip to `--out` itself (a Muse worker runs in private scratch; references are copied in). `ffprobe` must find a video stream; the duration must be within ±1.5 s of `--duration` when given, and the frame shape within 3% of `--ratio`. The envelope's `video` reports `duration_s`, `width`, `height`, `video_codec`, and `has_audio`. A clip that misses duration or shape is still published (it was paid for) but exits 1 with the reason. A missing or non-video file fails. The worker may not draw a video with code (no ffmpeg slideshow, no Remotion).
 
-**fal.** `--agent fal --model ID` uses fal's queue HTTP API: submit, poll `status_url`, read `response_url`, download `video.url`. Reference images go as base64 data URIs (`image_url`, plus `image_urls` when there are several); `--duration` is sent as a string and `--ratio` as `aspect_ratio`. Models differ, so `--agent-arg KEY=JSON` adds or replaces an input field and `KEY=null` drops one. The key comes from `FAL_KEY` or `FAL_KEY=...` in `~/.config/yoyo/fal.env` (must be `chmod 600`). It is sent only to the queue's own origin, and never written to the ledger, the envelope, or an error.
+**Flow.** `--agent flow` runs `flowctl video animate` (Google Flow in the signed-in agent Chrome; image-to-video only). The first `--image` is the start frame and a second the end frame; `--duration` is 4, 6 or 8 (`--length`), `--ratio` 16:9 or 9:16, `--model` a flowctl alias (`veo-lite` default, `veo-fast`, `veo-quality`, `omni`). `--agent-arg` appends a raw `flowctl` argument, e.g. `--agent-arg=--max-credits --agent-arg 60`. `flowctl` writes its job file once the clip exists in Flow; yoyo copies it into `videogen.json`, and `--resume` runs `flowctl video resume` on it. `YOYO_FLOWCTL` overrides the binary.
+
+**Replicate.** `--agent replicate --model OWNER/NAME` creates a prediction on the official-model endpoint; `OWNER/NAME:VERSION` posts the version to `/v1/predictions`. In auto, the model is `--model`, else `YOYO_REPLICATE_MODEL`, else `bytedance/seedance-2.0-fast` (5 s 720p with dialogue audio, about $0.15/s in Dec 2026). The input is `prompt`, `duration` (an integer), `aspect_ratio`, and the one `--image` in the `image` field; `--image-field NAME` renames it (`start_image` for Kling, `first_frame_image` for Hailuo, `first_frame` for Wan). An image up to 256 KB goes as a data URI, a larger one through Replicate's Files API. `--agent-arg KEY=JSON` / `KEY=null` works as for fal. yoyo records the prediction id the moment it exists, polls `/v1/predictions/ID` on the API origin, and downloads the output URL at once (Replicate deletes outputs after an hour). The token comes from `REPLICATE_API_TOKEN` or `REPLICATE_API_TOKEN=...` in `~/.config/yoyo/replicate.env` (must be `chmod 600`); it goes only to the API, and to `replicate.delivery` only if a download there answers 401/403.
+
+**fal.** `--agent fal --model ID` uses fal's queue HTTP API: submit, poll `status_url`, read `response_url`, download `video.url`. Reference images go as base64 data URIs (`image_url`, or `--image-field`, plus `image_urls` when there are several); `--duration` is sent as a string and `--ratio` as `aspect_ratio`. Models differ, so `--agent-arg KEY=JSON` adds or replaces an input field and `KEY=null` drops one. The key comes from `FAL_KEY` or `FAL_KEY=...` in `~/.config/yoyo/fal.env` (must be `chmod 600`). It is sent only to the queue's own origin. Neither key is written to the ledger, the envelope, or an error, or passed to any delegate's environment.
 
 ## Custom agents
 
