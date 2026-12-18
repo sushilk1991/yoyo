@@ -79,7 +79,7 @@ class YoyoTests(CliTestCase):
         code, stdout, stderr = self.run_cli(["--version"])
 
         self.assertEqual(code, 0, stderr)
-        self.assertEqual(stdout.strip(), "yoyo 0.38.0")
+        self.assertEqual(stdout.strip(), "yoyo 0.38.1")
 
     def test_custom_agent_receives_rendered_prompt_on_stdin(self):
         env = {"YOYO_AGENT_ECHO": "python3 -c \"import sys; print(sys.stdin.read())\""}
@@ -5729,7 +5729,7 @@ class VideogenTests(CliTestCase):
         import http.server
         import threading
 
-        seen = []
+        seen, agents = [], []
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *args):
@@ -5737,6 +5737,7 @@ class VideogenTests(CliTestCase):
 
             def do_GET(self):
                 seen.append((self.headers.get("Host"), self.headers.get("Authorization")))
+                agents.append(self.headers.get("User-Agent"))
                 if self.path == "/same":
                     self.send_response(302)
                     self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/other")
@@ -5759,6 +5760,7 @@ class VideogenTests(CliTestCase):
         seen.clear()
         yoyo.video_request("replicate", "GET", f"http://127.0.0.1:{port}/same", self.RKEY)
         self.assertEqual([auth for _, auth in seen], [f"Bearer {self.RKEY}"] * 2)
+        self.assertEqual(set(agents), {f"yoyo/{yoyo.VERSION}"})  # Cloudflare refuses urllib's default
 
     def test_replicate_uploads_a_large_image_and_resume_only_polls(self):
         base, seen, state = self._serve_replicate()

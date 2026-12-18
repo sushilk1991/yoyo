@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator
 
 
-VERSION = "0.38.0"
+VERSION = "0.38.1"
 # The implicit deadline renews on captured activity, bounded by an absolute
 # ceiling. Caller-chosen task budgets and buffered agents remain hard kills.
 DEFAULT_TIMEOUT_SECONDS = 14400
@@ -5459,7 +5459,8 @@ def video_request(route: str, method: str, url: str, key: str | None, body: dict
     import urllib.parse
     import urllib.request
 
-    headers = {"Accept": "application/json"}
+    # Replicate's Cloudflare edge refuses urllib's default User-Agent (error 1010).
+    headers = {"Accept": "application/json", "User-Agent": f"yoyo/{VERSION}"}
     if key:
         headers["Authorization"] = f"{'Key' if route == 'fal' else 'Bearer'} {key}"
     data = None
