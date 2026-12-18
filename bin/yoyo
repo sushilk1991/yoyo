@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator
 
 
-VERSION = "0.38.1"
+VERSION = "0.38.2"
 # The implicit deadline renews on captured activity, bounded by an absolute
 # ceiling. Caller-chosen task budgets and buffered agents remain hard kills.
 DEFAULT_TIMEOUT_SECONDS = 14400
@@ -5127,9 +5127,9 @@ VIDEO_JOB_FILE = "job_id.txt"
 VIDEO_JOB_RE = re.compile(r"^JOB_ID:\s*([A-Za-z0-9_.:-]{1,200})\s*$", re.MULTILINE)
 FAL_QUEUE_URL = "https://queue.fal.run"
 REPLICATE_API_URL = "https://api.replicate.com/v1"
-# auto's Replicate model when neither --model nor YOYO_REPLICATE_MODEL names one:
-# 5 s 720p with native dialogue audio, about $0.15/s (Replicate catalog, Dec 2026).
-REPLICATE_MODEL = "bytedance/seedance-2.0-fast"
+# Owner decision (18 Dec 2026): Replicate is for the cheap MiniMax H3 models only.
+REPLICATE_MODELS = ("minimax/h3-highspeed", "minimax/h3-lite")
+REPLICATE_MODEL = REPLICATE_MODELS[0]  # default when neither --model nor YOYO_REPLICATE_MODEL names one
 REPLICATE_DATA_URI_BYTES = 256 * 1024  # Replicate: data URIs for small files, the Files API above that
 VIDEO_API_KEYS = {"fal": "FAL_KEY", "replicate": "REPLICATE_API_TOKEN"}
 # Routes yoyo drives itself (HTTP or a local CLI), not delegated agents.
@@ -5436,7 +5436,7 @@ def video_input(args: argparse.Namespace, route: str, fields: dict[str, Any]) ->
     """A route's video input; --agent-arg KEY=JSON adds, replaces, or (null) drops a field."""
     body: dict[str, Any] = {"prompt": args.prompt_text, **fields}
     if args.ratio:
-        body["aspect_ratio"] = args.ratio
+        body["ratio" if route == "replicate" else "aspect_ratio"] = args.ratio  # MiniMax H3 names it `ratio`
     for item in args.agent_arg or []:
         name, sep, raw = item.partition("=")
         if not sep or not name:
@@ -5604,13 +5604,16 @@ def run_videogen_replicate(args: argparse.Namespace, out: Path, refs: list[Path]
     model = (record or {}).get("model") or args.model or os.environ.get("YOYO_REPLICATE_MODEL", "").strip() or REPLICATE_MODEL
     base = os.environ.get("YOYO_REPLICATE_API_URL", REPLICATE_API_URL).rstrip("/")
     name, _, version = model.partition(":")
+    if name not in REPLICATE_MODELS:
+        raise YoyoError(f"--agent replicate allows only {' and '.join(REPLICATE_MODELS)}, not {model!r}; "
+                        "Muse Video 2 is the Muse route (--agent muse)")
     submit_url = f"{base}/predictions" if version else f"{base}/models/{name}/predictions"
     result: dict[str, Any] = {"agent": "replicate", "model": model, "trace_id": args.trace_id, "exit_code": 0}
     if record is None and len(refs) > 1:
         raise YoyoError("--agent replicate sends one --image; pass more as --agent-arg FIELD=JSON for the model")
 
     def body(images: list[str]) -> dict[str, Any]:
-        fields = {args.image_field or "image": images[0]} if images else {}
+        fields = {args.image_field or "first_frame_image": images[0]} if images else {}
         if args.duration is not None:
             fields["duration"] = args.duration
         return {**({"version": version} if version else {}), "input": video_input(args, "replicate", fields)}
@@ -10438,9 +10441,9 @@ def build_parser() -> argparse.ArgumentParser:
     videogen.add_argument("--duration", type=int, help="Clip length in whole seconds (Muse: 4-30, default 10)")
     videogen.add_argument("--ratio", choices=VIDEO_RATIOS, help="Frame shape (default 9:16)")
     videogen.add_argument("--agent", default="auto", help="muse, flow, replicate, fal, or auto (default): muse, then flow, then replicate, each only when the one before certainly made no paid job; a route not set up here is skipped")
-    videogen.add_argument("--model", help="replicate: OWNER/NAME[:VERSION] (auto too; default $YOYO_REPLICATE_MODEL or " + REPLICATE_MODEL + "); fal: model id; flow: veo-lite (default), veo-fast, veo-quality, omni; muse: a Muse model")
+    videogen.add_argument("--model", help="replicate: only " + " or ".join(REPLICATE_MODELS) + ", optionally :VERSION (auto too; default $YOYO_REPLICATE_MODEL or " + REPLICATE_MODEL + "; Muse Video 2 is the muse route, not Replicate); fal: model id; flow: veo-lite (default), veo-fast, veo-quality, omni; muse: a Muse model")
     videogen.add_argument("--agent-arg", action="append", help="muse/flow: a raw CLI argument; replicate/fal: an input field KEY=JSON (null drops a default field)")
-    videogen.add_argument("--image-field", help="replicate/fal: the input field for the first --image (default image / image_url), e.g. start_image, first_frame_image")
+    videogen.add_argument("--image-field", help="replicate/fal: the input field for the first --image (default first_frame_image / image_url)")
     videogen.add_argument("--resume", metavar="RUN_ID", help="Only fetch the job that run recorded (status/download); never generates")
     videogen.add_argument("--cwd", default=os.getcwd())
     videogen.add_argument("--caller", default=os.environ.get("YOYO_CALLER", "unknown"))

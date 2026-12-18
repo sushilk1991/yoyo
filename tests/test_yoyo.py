@@ -79,7 +79,7 @@ class YoyoTests(CliTestCase):
         code, stdout, stderr = self.run_cli(["--version"])
 
         self.assertEqual(code, 0, stderr)
-        self.assertEqual(stdout.strip(), "yoyo 0.38.1")
+        self.assertEqual(stdout.strip(), "yoyo 0.38.2")
 
     def test_custom_agent_receives_rendered_prompt_on_stdin(self):
         env = {"YOYO_AGENT_ECHO": "python3 -c \"import sys; print(sys.stdin.read())\""}
@@ -5649,7 +5649,7 @@ class VideogenTests(CliTestCase):
             out = Path(tmp) / "c.mp4"
             code, stdout, stderr = self.run_cli(
                 ["videogen", "x", "--agent", "fal", "--model", "fal-ai/test/i2v", "--out", str(out), "--duration", "4",
-                 "--image", str(self.REF), "--agent-arg", "aspect_ratio=null", "--agent-arg", "seed=3", "--json"],
+                 "--image", str(self.REF), "--agent-arg", "ratio=null", "--agent-arg", "seed=3", "--json"],
                 env=self._fal_env(tmp, base))
 
             self.assertEqual(code, 0, stderr)
@@ -5659,7 +5659,7 @@ class VideogenTests(CliTestCase):
             self.assertEqual((method, path, auth), ("POST", "/fal-ai/test/i2v", f"Key {self.KEY}"))
             self.assertTrue(body["image_url"].startswith("data:image/png;base64,"))
             self.assertEqual((body["duration"], body["seed"]), ("4", 3))
-            self.assertNotIn("aspect_ratio", body)
+            self.assertNotIn("ratio", body)
             self.assertIsNone(seen[-1][2])  # the file download carries no key
             ledger = "".join(p.read_text(errors="replace") for p in (Path(tmp) / "state").rglob("*") if p.is_file())
             for text in (stdout, stderr, ledger):
@@ -5692,22 +5692,39 @@ class VideogenTests(CliTestCase):
                 os.environ.pop("REPLICATE_API_TOKEN", None)
                 self.assertEqual(yoyo.route_key("replicate"), self.RKEY)
 
+    def test_replicate_allows_only_minimax_h3(self):
+        self.assertEqual(yoyo.REPLICATE_MODEL, "minimax/h3-highspeed")
+        base, seen, _ = self._serve_replicate()
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._replicate_env(tmp, base)
+            for model_args, extra in ((["--model", "bytedance/seedance-2.0-fast"], {}), (["--model", "owner/vid:abc"], {}),
+                                      ([], {"YOYO_REPLICATE_MODEL": "owner/vid"})):
+                code, stdout, stderr = self.run_cli(["videogen", "x", "--agent", "replicate", *model_args,
+                                                     "--out", str(Path(tmp) / "c.mp4"), "--json"], env={**env, **extra})
+                self.assertEqual(code, 1)
+                self.assertIn("minimax/h3-highspeed and minimax/h3-lite", json.loads(stdout)["error"])
+            self.assertEqual(seen, [])
+            code, _, stderr = self.run_cli(["videogen", "x", "--agent", "replicate", "--model", "minimax/h3-highspeed:v1",
+                                            "--out", str(Path(tmp) / "c.mp4"), "--json"], env=env)
+            self.assertEqual(code, 0, stderr)
+            self.assertEqual(seen[0][1], "/predictions")
+
     def test_replicate_round_trip_keeps_the_key_secret(self):
         base, seen, _ = self._serve_replicate()
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "c.mp4"
             code, stdout, stderr = self.run_cli(
-                ["videogen", "x", "--agent", "replicate", "--model", "owner/vid", "--out", str(out), "--duration", "4",
-                 "--image", str(self.REF), "--image-field", "start_image", "--agent-arg", "seed=3", "--json"],
+                ["videogen", "x", "--agent", "replicate", "--model", "minimax/h3-lite", "--out", str(out), "--duration", "4",
+                 "--image", str(self.REF), "--image-field", "first_frame_image", "--agent-arg", "seed=3", "--json"],
                 env=self._replicate_env(tmp, base))
 
             self.assertEqual(code, 0, stderr)
             payload = json.loads(stdout)
-            self.assertEqual((payload["agent"], payload["job_id"], payload["model"]), ("replicate", "pred-1", "owner/vid"))
+            self.assertEqual((payload["agent"], payload["job_id"], payload["model"]), ("replicate", "pred-1", "minimax/h3-lite"))
             method, path, auth, body = seen[0]
-            self.assertEqual((method, path, auth), ("POST", "/models/owner/vid/predictions", f"Bearer {self.RKEY}"))
-            self.assertTrue(body["input"]["start_image"].startswith("data:image/png;base64,"))
-            self.assertEqual((body["input"]["duration"], body["input"]["aspect_ratio"], body["input"]["seed"]), (4, "9:16", 3))
+            self.assertEqual((method, path, auth), ("POST", "/models/minimax/h3-lite/predictions", f"Bearer {self.RKEY}"))
+            self.assertTrue(body["input"]["first_frame_image"].startswith("data:image/png;base64,"))
+            self.assertEqual((body["input"]["duration"], body["input"]["ratio"], body["input"]["seed"]), (4, "9:16", 3))
             self.assertEqual([item[1] for item in seen[1:]], ["/predictions/pred-1"] * 2 + ["/delivery/clip.mp4"])
             self.assertIsNone(seen[-1][2])  # the file download carries no key
             ledger = "".join(p.read_text(errors="replace") for p in (Path(tmp) / "state").rglob("*") if p.is_file())
@@ -5718,7 +5735,7 @@ class VideogenTests(CliTestCase):
             # A pinned version posts to /predictions; an error body that echoes the key is redacted.
             base, seen, _ = self._serve_replicate(fail_submit=True)
             code, stdout, stderr = self.run_cli(
-                ["videogen", "x", "--agent", "replicate", "--model", "owner/vid:abc123", "--out", str(out), "--json"],
+                ["videogen", "x", "--agent", "replicate", "--model", "minimax/h3-lite:abc123", "--out", str(out), "--json"],
                 env=self._replicate_env(tmp, base))
             self.assertEqual(code, 1)
             self.assertEqual((seen[0][1], seen[0][3]["version"]), ("/predictions", "abc123"))
@@ -5770,14 +5787,14 @@ class VideogenTests(CliTestCase):
             env = self._replicate_env(tmp, base)
             with mock.patch.object(yoyo, "REPLICATE_DATA_URI_BYTES", 10):
                 code, stdout, stderr = self.run_cli(
-                    ["videogen", "x", "--agent", "replicate", "--model", "owner/vid", "--out", str(out),
+                    ["videogen", "x", "--agent", "replicate", "--model", "minimax/h3-lite", "--out", str(out),
                      "--image", str(self.REF), "--json"], env=env)
             self.assertEqual(code, 1)
             payload = json.loads(stdout)
             self.assertIn("replicate prediction failed: boom", payload["error"])
             self.assertEqual(seen[0][:3], ("POST", "/files", f"Bearer {self.RKEY}"))
             self.assertTrue(seen[0][3].startswith("multipart/form-data; boundary="))
-            self.assertEqual(seen[1][3]["input"]["image"], f"{base}/files/f-1")
+            self.assertEqual(seen[1][3]["input"]["first_frame_image"], f"{base}/files/f-1")
 
             seen.clear()
             state["final"] = "succeeded"
