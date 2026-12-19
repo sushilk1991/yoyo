@@ -5212,10 +5212,7 @@ def find_videogen_record(run_dir: Path) -> dict[str, Any] | None:
         return None
     for sibling in siblings:
         path = sibling / VIDEOGEN_RECORD
-        try:
-            if sibling == run_dir or not path.is_file():
-                continue
-        except OSError:
+        if sibling == run_dir or not os.path.isfile(path):
             continue
         if (run_meta(sibling) or {}).get("trace_id") != trace:
             continue

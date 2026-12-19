@@ -5347,8 +5347,8 @@ class VideogenRecordTests(CliTestCase):
 
         with mock.patch.dict(os.environ, {"YOYO_STATE_DIR": self._state_guard.name}):
             parent = make_run("07-parent", "shared", {"state": "started"})
-            plain = make_run("06-plain", "shared")
-            unrelated = make_run("05-unrelated", "other")
+            make_run("06-plain", "shared")
+            make_run("05-unrelated", "other")
             make_run("04-wrong-trace", "other", {"job_id": "wrong"})
             make_run("03-pending", "shared", {})
             make_run("01-older", "shared", {"job_id": "older"})
@@ -5356,8 +5356,10 @@ class VideogenRecordTests(CliTestCase):
 
             with mock.patch.object(yoyo, "run_meta", wraps=yoyo.run_meta) as meta:
                 self.assertEqual(yoyo.find_videogen_record(parent), {"job_id": "newer"})
-            self.assertNotIn(mock.call(plain), meta.call_args_list)
-            self.assertNotIn(mock.call(unrelated), meta.call_args_list)
+            self.assertEqual(
+                {c.args[0].name for c in meta.call_args_list},
+                {"07-parent", "04-wrong-trace", "03-pending", "02-newer"},
+            )
 
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "videogen verification needs ffmpeg")
