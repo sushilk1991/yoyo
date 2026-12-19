@@ -5365,6 +5365,33 @@ class ImagegenRoutingTests(CliTestCase):
             self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()), ["art.png", "src.bmp"])  # no temp left
 
 
+class VideogenRecordTests(CliTestCase):
+    def test_child_lookup_skips_metadata_for_runs_without_video_records(self):
+        def make_run(name, trace, record=None):
+            run = yoyo.runs_root() / name
+            run.mkdir(parents=True)
+            (run / "meta.json").write_text(json.dumps({"trace_id": trace}))
+            if record is not None:
+                (run / yoyo.VIDEOGEN_RECORD).write_text(json.dumps(record))
+            return run
+
+        with mock.patch.dict(os.environ, {"YOYO_STATE_DIR": self._state_guard.name}):
+            parent = make_run("07-parent", "shared", {"state": "started"})
+            make_run("06-plain", "shared")
+            make_run("05-unrelated", "other")
+            make_run("04-wrong-trace", "other", {"job_id": "wrong"})
+            make_run("03-pending", "shared", {})
+            make_run("01-older", "shared", {"job_id": "older"})
+            make_run("02-newer", "shared", {"job_id": "newer"})
+
+            with mock.patch.object(yoyo, "run_meta", wraps=yoyo.run_meta) as meta:
+                self.assertEqual(yoyo.find_videogen_record(parent), {"job_id": "newer"})
+            self.assertEqual(
+                {c.args[0].name for c in meta.call_args_list},
+                {"07-parent", "04-wrong-trace", "03-pending", "02-newer"},
+            )
+
+
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "videogen verification needs ffmpeg")
 class VideogenTests(CliTestCase):
     """`yoyo videogen` with a fake Muse worker and a mock fal queue; nothing is paid for."""

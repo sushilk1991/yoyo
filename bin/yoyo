@@ -5210,9 +5210,12 @@ def find_videogen_record(run_dir: Path) -> dict[str, Any] | None:
     except OSError:
         return None
     for sibling in siblings:
-        if sibling == run_dir or (run_meta(sibling) or {}).get("trace_id") != trace:
+        path = sibling / VIDEOGEN_RECORD
+        if sibling == run_dir or not os.path.isfile(path):
             continue
-        record = load_json_file(sibling / VIDEOGEN_RECORD)
+        if (run_meta(sibling) or {}).get("trace_id") != trace:
+            continue
+        record = load_json_file(path)
         if record and record.get("job_id"):
             return record
     return None
