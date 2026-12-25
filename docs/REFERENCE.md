@@ -637,5 +637,5 @@ yoyo doctor --live --strict   # exit 1 on any failed probe or missing agent
 ## Test
 
 ```bash
-python3 -m unittest discover -s tests
+python3 tests/run.py
 ```
