@@ -8,7 +8,7 @@ From the repo root. There is no package build.
 
 ```
 python3 -m py_compile bin/yoyo
-python3 -m unittest discover -s tests
+python3 tests/run.py
 python3 -m unittest tests.test_yoyo.YoyoTests.test_version_outputs_current_release
 python3 bin/yoyo --help
 ```
@@ -29,7 +29,7 @@ Both must exit 0:
 
 ```
 python3 -m py_compile bin/yoyo
-python3 -m unittest discover -s tests
+python3 tests/run.py
 ```
 
 Skill edits also: `python3 -m unittest tests.test_yoyo.SkillGuardTests`

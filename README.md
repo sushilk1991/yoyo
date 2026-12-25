@@ -153,7 +153,7 @@ Full flags, the access model, custom agents, and design details: **[docs/REFEREN
 ## Test
 
 ```bash
-python3 -m unittest discover -s tests
+python3 tests/run.py
 ```
 
 MIT licensed.
