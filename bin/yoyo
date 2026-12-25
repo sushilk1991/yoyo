@@ -2303,7 +2303,7 @@ def _prune_run_streams(root: int, name: str, cutoff: float) -> None:
 def prune_old_streams() -> None:
     """Once per UTC day, remove only old, inactive runs' regular captures."""
     try:
-        days = int(os.environ.get("YOYO_RETENTION_DAYS", "30"))
+        days = int(os.environ.get("YOYO_RETENTION_DAYS", "180"))
         if days <= 0:
             return
         now = utc_now()

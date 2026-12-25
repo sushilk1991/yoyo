@@ -10321,7 +10321,7 @@ class TokenAuditTests(CliTestCase):
 
 
 class RetentionTests(CliTestCase):
-    def _old(self, *, age_days=40, running=False, completed=True):
+    def _old(self, *, age_days=190, running=False, completed=True):
         number = getattr(self, "_retention_number", 0) + 1
         self._retention_number = number
         path = Path(self._state_guard.name) / "runs" / f"20260101T000001-{number:08x}"
@@ -10348,7 +10348,7 @@ class RetentionTests(CliTestCase):
 
     def test_default_retention_removes_only_old_raw_streams_and_keeps_audit(self):
         old = self._old()
-        recent = self._old(age_days=20)
+        recent = self._old(age_days=170)
         preserved = {name: (old / name).read_bytes() for name in ("meta.json", "result.json", "answer.txt", "prompt.txt")}
         code, out, err = self._finish()
         self.assertEqual(code, 0, err)
@@ -10357,7 +10357,7 @@ class RetentionTests(CliTestCase):
             self.assertTrue((recent / name).exists())
         for name, content in preserved.items():
             self.assertEqual((old / name).read_bytes(), content)
-        code, out, err = self.run_cli(["runs", "audit", "--days", "90", "--json"])
+        code, out, err = self.run_cli(["runs", "audit", "--days", "365", "--json"])
         self.assertEqual(code, 0, err)
         row = json.loads(out)["agents"][0]
         self.assertEqual(row["calls"], 3)
