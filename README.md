@@ -2,7 +2,7 @@
 
 **Let your coding agents call each other.**
 
-`yoyo` is a tiny CLI that lets Claude Code, Codex, Pi — any agent CLI — delegate to, review, and cross-check one another. Ask two or three vendors the same question, compare, and keep the best answer. One Python file, zero dependencies, no daemon.
+`yoyo` is a tiny CLI that lets Claude Code, Codex, Pi — any agent CLI — delegate to, review, and cross-check one another. Ask two or three vendors the same question, compare, and keep the best answer. Stdlib-only Python, zero dependencies, no daemon.
 
 ```bash
 # Claude wrote it — let Codex tear it apart
