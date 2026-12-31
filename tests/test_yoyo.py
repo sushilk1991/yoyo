@@ -10560,5 +10560,91 @@ class RetentionTests(CliTestCase):
         self.assertFalse((old / "stderr.txt").exists())
 
 
+class CodexIsolationTests(CliTestCase):
+    def test_isolation_env_adds_prompt_isolation_config(self):
+        code, stdout, stderr = self.run_cli(
+            ["ask", "codex", "--dry-run", "--json", "hello"],
+            env={"YOYO_CODEX_ISOLATE": "1"},
+        )
+        self.assertEqual(code, 0, stderr)
+        command = json.loads(stdout)["command"]
+        configs = [command[i + 1] for i, part in enumerate(command) if part == "-c"]
+        self.assertEqual(
+            [item for item in configs if item in yoyo.CODEX_ISOLATION_CONFIG],
+            list(yoyo.CODEX_ISOLATION_CONFIG),
+        )
+        self.assertIn("skills.include_instructions=false", configs)
+        self.assertIn("project_doc_max_bytes=0", configs)
+        self.assertIn("include_environment_context=false", configs)
+
+    def test_isolation_is_opt_in(self):
+        code, stdout, stderr = self.run_cli(
+            ["ask", "codex", "--dry-run", "--json", "hello"],
+        )
+        self.assertEqual(code, 0, stderr)
+        command = json.loads(stdout)["command"]
+        self.assertNotIn("skills.include_instructions=false", command)
+        self.assertNotIn("project_doc_max_bytes=0", command)
+
+    def test_codex_home_passed_to_child_env(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "codex-home"
+            home.mkdir()
+            script = "import os; print('HOME=' + os.environ.get('CODEX_HOME', ''))"
+            config = Path(tmp) / "agents.json"
+            config.write_text(
+                json.dumps({"agents": {"codex-probe": {"kind": "codex", "command": ["python3", "-c", script]}}}),
+                encoding="utf-8",
+            )
+            env = {"YOYO_STATE_DIR": tmp, "YOYO_CONFIG": str(config), "YOYO_CODEX_HOME": str(home)}
+            code, stdout, stderr = self.run_cli(["ask", "codex-probe", "--json", "hello"], env=env)
+            self.assertEqual(code, 0, stderr)
+            self.assertEqual(json.loads(stdout)["stdout"].strip(), "HOME=" + str(home))
+
+    def test_codex_home_reaches_quota_probe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "codex-home"
+            home.mkdir()
+            bin_dir = Path(tmp) / "bin"
+            bin_dir.mkdir()
+            recorded = Path(tmp) / "codex-home.txt"
+            exe = bin_dir / "codex"
+            exe.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, sys\n"
+                f"open({str(recorded)!r}, 'w').write(os.environ.get('CODEX_HOME', ''))\n"
+                "for line in sys.stdin:\n"
+                "    msg = json.loads(line)\n"
+                "    method = msg.get('method')\n"
+                "    if method == 'initialized': continue\n"
+                "    result = {'rateLimits': {'primary': {'usedPercent': 1}}} if method == 'account/rateLimits/read' else {}\n"
+                "    print(json.dumps({'id': msg.get('id'), 'result': result}), flush=True)\n"
+            )
+            exe.chmod(0o755)
+            env = {
+                "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"],
+                "YOYO_CONFIG": str(Path(tmp) / "absent.json"),
+                "YOYO_CODEX_HOME": str(home),
+            }
+            code, stdout, stderr = self.run_cli(["quota", "codex", "--json"], env=env)
+            self.assertEqual(code, 0, stderr)
+            self.assertEqual(recorded.read_text(), str(home))
+            self.assertEqual(json.loads(stdout)[0]["source"], "live")
+
+    def test_invalid_codex_home_fails_loudly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            not_a_dir = Path(tmp) / "file"
+            not_a_dir.write_text("x", encoding="utf-8")
+            for value in ("relative/codex-home", str(Path(tmp) / "missing"), str(not_a_dir)):
+                with self.subTest(value=value):
+                    code, stdout, stderr = self.run_cli(
+                        ["ask", "codex", "--dry-run", "--json", "hello"],
+                        env={"YOYO_CODEX_HOME": value},
+                    )
+                    self.assertEqual(code, 2)
+                    self.assertEqual(stdout, "")
+                    self.assertIn("YOYO_CODEX_HOME", stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

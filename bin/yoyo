@@ -202,6 +202,9 @@ from yoyo_lib.agents import (
     _muse_prompt_cmd,
     resolve_effort,
     _agent_arg_sets_effort,
+    CODEX_ISOLATION_CONFIG,
+    codex_home,
+    codex_child_env,
     command_for_agent,
     ask_wants_stdin,
     read_background_stdin,
@@ -432,23 +435,26 @@ def _install_signal_handlers() -> None:
 
 
 def _terminate_child(proc: subprocess.Popen, pgid: int | None, interrupt_grace: float = 0,
-                     terminate_grace: float = 2) -> None:
+                     terminate_grace: float = 0) -> None:
     # Claude flushes its result and transcript on SIGINT. Keep the deadline a
     # failure even when that graceful shutdown exits 0; kill surviving tools.
+    steps = []
     if interrupt_grace:
-        for sig, grace in ((signal.SIGINT, interrupt_grace),
-                           (signal.SIGTERM, terminate_grace)):
-            try:
-                if pgid is not None and os.name == "posix":
-                    os.killpg(pgid, sig)
-                else:
-                    proc.send_signal(sig)
-                proc.wait(timeout=grace)
-                break
-            except subprocess.TimeoutExpired:
-                continue
-            except OSError:
-                break
+        steps.append((signal.SIGINT, interrupt_grace))
+    if terminate_grace:
+        steps.append((signal.SIGTERM, terminate_grace))
+    for sig, grace in steps:
+        try:
+            if pgid is not None and os.name == "posix":
+                os.killpg(pgid, sig)
+            else:
+                proc.send_signal(sig)
+            proc.wait(timeout=grace)
+            break
+        except subprocess.TimeoutExpired:
+            continue
+        except OSError:
+            break
     if pgid is not None and os.name == "posix":
         try:
             os.killpg(pgid, signal.SIGKILL)
@@ -812,7 +818,7 @@ def run_to_files(
     soft_timeout: bool = False,
     timeout_state: dict[str, Any] | None = None,
     interrupt_grace: float = 0,
-    terminate_grace: float = 2,
+    terminate_grace: float = 0,
 ) -> subprocess.CompletedProcess[str]:
     # Metadata probes and completion checks call this without a soft policy.
     state = timeout_state if timeout_state is not None else {}
@@ -839,7 +845,7 @@ def run_to_files(
             except OSError:
                 pgid = None
         if pgid is not None:
-            stop = (lambda: _terminate_child(proc, pgid, interrupt_grace, terminate_grace)) if interrupt_grace else None
+            stop = (lambda: _terminate_child(proc, pgid, interrupt_grace, terminate_grace)) if interrupt_grace or terminate_grace else None
             _register_child(pgid, stop)
 
         feeder = threading.Thread(target=_feed_stdin, args=(proc, prompt), daemon=True)
@@ -2578,6 +2584,9 @@ def execute_agent_call(
                     entry["recover"] = recover_signal
 
         try:
+            call_env = delegate_env(args.trace_id, journal_dir.name if journal_dir is not None else None)
+            if agents[agent_name].flavor == "codex":
+                call_env = codex_child_env(call_env)
             proc = run_to_files(
                 cmd,
                 feed,
@@ -2588,7 +2597,7 @@ def execute_agent_call(
                 idle_timeout=idle_timeout,
                 heartbeat=heartbeat,
                 label=label,
-                env=delegate_env(args.trace_id, journal_dir.name if journal_dir is not None else None),
+                env=call_env,
                 soft_timeout=soft_timeout,
                 timeout_state=timeout_state,
                 interrupt_grace=interrupt_grace,
@@ -7111,8 +7120,9 @@ def quota_for_agent(agent: str, cwd: Path, timeout: float, agents: dict[str, Age
         return observed_claude_quota(agent)
     if agent == "muse":
         return muse_quota(agents[agent].command[0], cwd, timeout)
+    env = codex_child_env(dict(os.environ)) if agents[agent].flavor == "codex" else None
     try:
-        with _metadata_process([agents[agent].command[0], "app-server"], cwd) as proc:
+        with _metadata_process([agents[agent].command[0], "app-server"], cwd, env=env) as proc:
             deadline = time.monotonic() + timeout
             _codex_initialize(proc, deadline)
             return codex_quota(_codex_request(proc, "account/rateLimits/read", {}, deadline))
@@ -7250,10 +7260,10 @@ def _codex_initialize(proc, deadline: float) -> None:
 
 
 @contextmanager
-def _metadata_process(cmd: list[str], cwd: Path) -> Iterator[Any]:
+def _metadata_process(cmd: list[str], cwd: Path, env: dict[str, str] | None = None) -> Iterator[Any]:
     try:
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL, cwd=str(cwd), start_new_session=True)
+                                stderr=subprocess.DEVNULL, cwd=str(cwd), env=env, start_new_session=True)
     except FileNotFoundError as exc:
         raise YoyoError(f"Agent command not found: {cmd[0]}") from exc
     _register_child(proc.pid)
@@ -7368,7 +7378,8 @@ def model_catalog(args: argparse.Namespace) -> dict[str, Any]:
                                    "--settings", '{"disableAllHooks":true}']
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         raise YoyoError("--timeout must be positive and finite")
-    with _metadata_process(cmd, resolve_cwd(args.cwd)) as proc:
+    env = codex_child_env(dict(os.environ)) if spec.flavor == "codex" else None
+    with _metadata_process(cmd, resolve_cwd(args.cwd), env=env) as proc:
         deadline = time.monotonic() + args.timeout
         discover = _codex_models if args.agent == "codex" else _claude_models
         result = discover(proc, deadline)
@@ -7401,6 +7412,17 @@ def _cmd_models(args: argparse.Namespace) -> int:
 # delegation keeps its zero-dependency path and never loads local weights.
 _ADVICE_MAX_BYTES = 65536
 _ADVICE_TIMEOUT = 30.0
+# Give baton time to forward SIGTERM to the MLX child group before SIGKILL.
+_ADVICE_TERMINATE_GRACE = 2.0
+
+
+def _advise_command(python: Path, helper: Path, model: Path) -> list[str]:
+    command = [str(python), str(helper), "--model", str(model)]
+    if os.environ.get("YOYO_NO_BATON") == "1" or (os.environ.get("BATON") or "").strip().lower() == "off":
+        return command
+    if shutil.which("baton"):
+        return ["baton", "run", "--lane", "ml", "--mem", "1G", "--", *command]
+    return command
 
 
 def _cmd_advise(args: argparse.Namespace) -> int:
@@ -7437,8 +7459,9 @@ def _cmd_advise(args: argparse.Namespace) -> int:
             with tempfile.TemporaryDirectory(prefix="yoyo-advice-") as tmp:
                 stdout_path, stderr_path = Path(tmp) / "stdout", Path(tmp) / "stderr"
                 try:
-                    proc = run_to_files([str(python), str(helper), "--model", str(model)], raw, source,
-                                        stdout_path, stderr_path, args.timeout)
+                    proc = run_to_files(_advise_command(python, helper, model), raw, source,
+                                        stdout_path, stderr_path, args.timeout,
+                                        terminate_grace=_ADVICE_TERMINATE_GRACE)
                 except subprocess.TimeoutExpired as exc:
                     raise YoyoError("Local advice timed out; keep the existing workflow") from exc
                 if proc.returncode != 0:

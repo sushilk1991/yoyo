@@ -139,6 +139,43 @@ def _agent_arg_sets_effort(spec: AgentSpec, agent_args: list[str] | None) -> boo
     return False
 
 
+CODEX_ISOLATION_CONFIG = (
+    "skills.include_instructions=false",
+    "project_doc_max_bytes=0",
+    "include_permissions_instructions=false",
+    "include_apps_instructions=false",
+    "include_collaboration_mode_instructions=false",
+    "include_environment_context=false",
+)
+
+
+def codex_home(env: dict[str, str] | None = None) -> str | None:
+    """Opt-in CODEX_HOME for codex calls; fail loud on an invalid explicit value."""
+    source = os.environ if env is None else env
+    raw = source.get("YOYO_CODEX_HOME")
+    if raw is None:
+        return None
+    value = raw.strip()
+    if not value:
+        return None
+    path = Path(value)
+    if not path.is_absolute():
+        raise YoyoError(f"YOYO_CODEX_HOME must be an absolute path: {value}")
+    if not path.is_dir():
+        raise YoyoError(f"YOYO_CODEX_HOME is not an existing directory: {value}")
+    return value
+
+
+def codex_child_env(env: dict[str, str]) -> dict[str, str]:
+    """Return the child environment with an opted-in CODEX_HOME applied."""
+    home = codex_home(env)
+    if home is None:
+        return env
+    child = dict(env)
+    child["CODEX_HOME"] = home
+    return child
+
+
 def command_for_agent(
     spec: AgentSpec,
     args: argparse.Namespace,
@@ -157,6 +194,7 @@ def command_for_agent(
     # (--model, raw --agent-arg passthrough, and the trailing prompt/stdin
     # sentinel) is applied once below so a new agent cannot silently drop it.
     if spec.flavor == "codex":
+        codex_home()
         codex_bin = spec.command[0]
         cmd = [codex_bin] if codex_exec_command else list(spec.command)
         if session_info:
@@ -187,6 +225,9 @@ def command_for_agent(
             cmd.append("--json")
         if effort:
             cmd.extend(["-c", f"model_reasoning_effort={effort}"])
+        if os.environ.get("YOYO_CODEX_ISOLATE") == "1":
+            for setting in CODEX_ISOLATION_CONFIG:
+                cmd.extend(["-c", setting])
     elif spec.flavor == "claude":
         # stream-json, as for cursor: every message and tool call lands in the
         # call's stdout capture as it happens (thread watch shows it, and a

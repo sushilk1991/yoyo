@@ -3,7 +3,10 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
+import tempfile
 from unittest import mock
 
 from test_yoyo import CliTestCase, ROOT, yoyo
@@ -13,7 +16,7 @@ class AdviceTests(CliTestCase):
     def _fixture(self, body):
         # A local fake runner exercises process boundaries without MLX or
         # model downloads in the regular, dependency-free test suite.
-        root = Path(self._state_guard.name)
+        root = Path(tempfile.mkdtemp(prefix='case-', dir=self._state_guard.name))
         home = root / 'decider'
         (home / 'venv/bin').mkdir(parents=True)
         (home / 'venv/bin/python').symlink_to(sys.executable)
@@ -24,8 +27,26 @@ class AdviceTests(CliTestCase):
         (source / 'extras/decider_mlx.py').write_text(body)
         evidence = root / 'evidence.json'
         evidence.write_text(json.dumps({'checks': [{'id': 'failure-1', 'kind': 'failure', 'state': 'session expired'}]}))
-        env = {'YOYO_DECIDER_HOME': str(home), 'YOYO_SOURCE_ROOT': str(source)}
+        env = {'YOYO_DECIDER_HOME': str(home), 'YOYO_SOURCE_ROOT': str(source), 'BATON': 'off'}
         return home, evidence, env
+
+    def _advise_with_fake_runner(self, evidence, env, baton_path):
+        commands = []
+
+        def fake_run(cmd, *args, **kwargs):
+            commands.append(cmd)
+            args[2].write_text(json.dumps({'advisory': True, 'decisions': []}))
+            return subprocess.CompletedProcess(cmd, 0)
+
+        real_which = shutil.which
+
+        def fake_which(name):
+            return baton_path if name == 'baton' else real_which(name)
+
+        with mock.patch.object(yoyo.shutil, 'which', side_effect=fake_which):
+            with mock.patch.object(yoyo, 'run_to_files', side_effect=fake_run):
+                code, stdout, stderr = self.run_cli(['advise', '--file', str(evidence)], env=env)
+        return code, stdout, stderr, commands
 
     def test_advice_keeps_evidence(self):
         home, evidence, env = self._fixture(
@@ -36,6 +57,39 @@ class AdviceTests(CliTestCase):
         self.assertEqual(code, 0, stderr)
         self.assertTrue(json.loads(stdout)['advisory'])
         self.assertEqual(evidence.read_bytes(), original)
+
+    def test_baton_wraps_ml_decider(self):
+        home, evidence, env = self._fixture('raise RuntimeError()\n')
+        env['BATON'] = None
+        env['YOYO_NO_BATON'] = None
+        code, stdout, stderr, commands = self._advise_with_fake_runner(evidence, env, '/opt/homebrew/bin/baton')
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(commands, [[
+            'baton', 'run', '--lane', 'ml', '--mem', '1G', '--',
+            str(home / 'venv/bin/python'),
+            str((home.parent / 'source/extras/decider_mlx.py').resolve()),
+            '--model', str(home / 'model'),
+        ]])
+
+    def test_baton_opt_out_and_fallback(self):
+        cases = [
+            ({'BATON': 'off'}, '/opt/homebrew/bin/baton', 'BATON=off'),
+            ({'YOYO_NO_BATON': '1'}, '/opt/homebrew/bin/baton', 'YOYO_NO_BATON=1'),
+            ({}, None, 'baton unavailable'),
+        ]
+        for overrides, baton_path, label in cases:
+            with self.subTest(label=label):
+                home, evidence, env = self._fixture('raise RuntimeError()\n')
+                env['BATON'] = None
+                env['YOYO_NO_BATON'] = None
+                env.update(overrides)
+                code, stdout, stderr, commands = self._advise_with_fake_runner(evidence, env, baton_path)
+                self.assertEqual(code, 0, stderr)
+                self.assertEqual(commands, [[
+                    str(home / 'venv/bin/python'),
+                    str((home.parent / 'source/extras/decider_mlx.py').resolve()),
+                    '--model', str(home / 'model'),
+                ]])
 
     def test_missing_backend(self):
         _, evidence, env = self._fixture('raise RuntimeError()')
@@ -65,6 +119,36 @@ class AdviceTests(CliTestCase):
         self.assertEqual(len(spawned), 1)
         with self.assertRaises(ProcessLookupError):
             os.kill(spawned[0].pid, 0)
+
+    def test_timeout_sigterm_reaches_child_process_group(self):
+        # baton runs the MLX helper in its own process group. A timeout must
+        # let baton catch SIGTERM and forward it before Yoyo resorts to SIGKILL.
+        _, evidence, env = self._fixture('raise RuntimeError("must not run")\n')
+        root = evidence.parent
+        pid_file = root / 'child.pid'
+        baton = root / 'baton'
+        baton.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, signal, subprocess, sys, time\n"
+            "def term(signum, frame):\n"
+            "    os.kill(child.pid, signal.SIGTERM)\n"
+            "    child.wait(timeout=2)\n"
+            "    raise SystemExit(0)\n"
+            "signal.signal(signal.SIGTERM, term)\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], start_new_session=True)\n"
+            f"open({str(pid_file)!r}, 'w').write(str(child.pid))\n"
+            "time.sleep(30)\n"
+        )
+        baton.chmod(0o755)
+        env.update({'BATON': None, 'YOYO_NO_BATON': None,
+                    'PATH': str(root) + os.pathsep + os.environ['PATH']})
+        code, stdout, stderr = self.run_cli(['advise', '--file', str(evidence), '--timeout', '0.5'], env=env)
+        self.assertEqual(code, 2)
+        self.assertIn('timed out', stderr)
+        self.assertEqual(stdout, '')
+        child_pid = int(pid_file.read_text())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child_pid, 0)
 
     def test_busy_model_does_not_load(self):
         home, evidence, env = self._fixture('raise RuntimeError("must not load")\n')

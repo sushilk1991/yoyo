@@ -28,6 +28,39 @@ class ModelCatalogTests(CliTestCase):
             with self.assertRaises(ProcessLookupError):
                 os.kill(int(pid_path.read_text()), 0)
 
+    def test_codex_catalog_uses_codex_home(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "codex-home"
+            home.mkdir()
+            recorded = Path(tmp) / "codex-home.txt"
+            executable = Path(tmp) / "codex"
+            executable.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, sys\n"
+                f"open({str(recorded)!r}, 'w').write(os.environ.get('CODEX_HOME', ''))\n"
+                "for line in sys.stdin:\n"
+                "    msg = json.loads(line)\n"
+                "    method = msg['method']\n"
+                "    if method == 'initialized': continue\n"
+                "    if method == 'account/read':\n"
+                "        result = {'account': {'type': 'chatgpt', 'planType': 'pro'}}\n"
+                "    elif method == 'model/list':\n"
+                "        result = {'data': [{'model': 'account-model', 'displayName': 'Available',\n"
+                "                   'description': 'From this account', 'isDefault': True}], 'nextCursor': None}\n"
+                "    else: result = {}\n"
+                "    print(json.dumps({'id': msg.get('id'), 'result': result}), flush=True)\n"
+            )
+            executable.chmod(0o755)
+            code, stdout, stderr = self.run_cli(
+                ["models", "codex", "--cwd", tmp, "--json"],
+                env={"PATH": tmp + os.pathsep + os.environ["PATH"],
+                     "YOYO_CONFIG": tmp + "/absent.json",
+                     "YOYO_CODEX_HOME": str(home)},
+            )
+            self.assertEqual(code, 0, stderr)
+            self.assertEqual(recorded.read_text(), str(home))
+            self.assertEqual(json.loads(stdout)["models"][0]["model"], "account-model")
+
     def test_custom_cli_is_not_probed(self):
         code, stdout, stderr = self.run_cli(
             ["models", "codex", "--json"], env={"YOYO_AGENT_CODEX": "false"})
